@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>代理池雷达 · 验收清单</title>
+<style>
+:root{
+  --bg:#0b0b0c;--surface:#141416;--surface2:#1c1c1f;--border:#2a2a2e;
+  --text:#ececec;--muted:#8a8a90;--accent:#7c6cf0;--ok:#4fb477;--warn:#e0a34a;--bad:#e2655c;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);font-size:14px;line-height:1.6}
+.wrap{max-width:860px;margin:0 auto;padding:48px 22px 90px}
+h1{font-size:26px;font-weight:500;letter-spacing:-.02em;margin:0 0 6px}
+.sub{color:var(--muted);font-size:13px;margin-bottom:28px}
+.meta{display:flex;gap:18px;flex-wrap:wrap;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:14px 16px;margin-bottom:26px;font-size:13px}
+.meta b{font-weight:500}
+.meta .k{color:var(--muted);margin-right:6px}
+.step{display:grid;grid-template-columns:34px 1fr;gap:14px;padding:18px 0;border-bottom:1px solid var(--border)}
+.step:last-child{border-bottom:none}
+.n{width:26px;height:26px;border-radius:50%;background:var(--surface2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--muted)}
+.step h3{margin:0 0 4px;font-size:15px;font-weight:500}
+.step p{margin:0 0 8px;color:var(--muted);font-size:13px}
+.exp{font-size:12.5px;color:var(--ok);margin-top:6px}
+.exp.warn{color:var(--warn)}
+code{font-family:var(--mono);font-size:12.5px;background:var(--surface2);border:1px solid var(--border);border-radius:6px;padding:2px 6px}
+pre{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:12px;overflow:auto;font-family:var(--mono);font-size:12.5px;margin:8px 0}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+.badge{display:inline-block;font-size:11px;padding:1px 8px;border-radius:99px;border:1px solid var(--border);color:var(--muted);margin-left:6px}
+.done{color:var(--ok);border-color:#255039}
+.foot{margin-top:34px;color:var(--muted);font-size:12.5px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>代理池雷达 · 验收清单</h1>
+  <div class="sub">按顺序走一遍，每步都有明确的「应该看到什么」。全部通过即验收完成。</div>
+
+  <div class="meta">
+    <div><span class="k">地址</span><a href="https://proxytest.114431.xyz">proxytest.114431.xyz</a></div>
+    <div><span class="k">账号</span><b>admin</b></div>
+    <div><span class="k">密码</span><b>admin123</b>（建议登录后立刻改）</div>
+    <div><span class="k">仓库</span><a href="https://github.com/w243420707/cf-proxy-radar">cf-proxy-radar</a></div>
+  </div>
+
+  <div class="step">
+    <div class="n">1</div>
+    <div>
+      <h3>未登录访问被挡在门外</h3>
+      <p>浏览器无痕窗口打开首页，或命令行：</p>
+      <pre>curl -s https://proxytest.114431.xyz/api/state</pre>
+      <div class="exp">应返回 <code>{"error":"未登录"}</code>，首页只显示登录表单。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">2</div>
+    <div>
+      <h3>用默认账号登录</h3>
+      <p>用户名 <code>admin</code>，密码 <code>admin123</code>。故意输错 5 次再试正确密码。</p>
+      <div class="exp">正确密码进入主界面；连续输错会提示「尝试过于频繁」（每分钟最多 5 次）。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">3</div>
+    <div>
+      <h3>点「立即检测」，看状态条动起来</h3>
+      <p>顶部进度条会显示阶段（ingest → check → geo → done）。首轮 ingest 约 25 分钟（每分钟解析 450 行）。</p>
+      <div class="exp warn">ingest 阶段进度条不动是正常的，它按行推进；进入 check 后「本轮检测」数字会逐分钟上涨。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">4</div>
+    <div>
+      <h3>地区卡片出现真实数据</h3>
+      <p>check 开始几分钟后，「按地区分布」会出现带国旗的卡片，数字为该地区可用条数；点卡片即按地区筛选。</p>
+      <div class="exp">卡片上的协议构成（如 socks5 12 · http 3）应与下方表格筛选结果一致。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">5</div>
+    <div>
+      <h3>抽样复验 3 条代理</h3>
+      <p>在表格里挑延迟最低的 3 条，点「复制」，用本地客户端或在线工具实测。</p>
+      <div class="exp">表格里的出口 IP 应与你实测时看到的出口 IP 一致（说明归属地是按真实出口算的）。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">6</div>
+    <div>
+      <h3>改密码后旧会话立刻失效</h3>
+      <p>设置 → 修改密码，填原密码 + 新密码（≥8 位）。然后在另一个浏览器窗口刷新。</p>
+      <div class="exp">旧窗口被踢回登录页，用新密码可登录。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">7</div>
+    <div>
+      <h3>中断可续跑</h3>
+      <p>跑到一半时，什么都不用做，等下一分钟。</p>
+      <div class="exp">状态条继续前进，不会从头再来（租约 120 秒，崩溃后自动被下一分钟接管）。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">8</div>
+    <div>
+      <h3>明暗两套主题 + 窄屏</h3>
+      <p>点右上角「明/暗」切换；把窗口拉窄到手机宽度。</p>
+      <div class="exp">两套主题文字都清晰可读；表格横向滚动，不撑破布局。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">9</div>
+    <div>
+      <h3>每日自动运行</h3>
+      <p>cron 为 <code>* * * * *</code>（每分钟一个 tick，引擎自判是否到点），默认 UTC 18:00 = 北京 02:00 启动新一轮。</p>
+      <div class="exp">第二天早上看「运行历史」，应有一条自动触发的记录（note 为 schedule）。</div>
+    </div>
+  </div>
+
+  <div class="foot">
+    已知边界：<br>
+    · 出站并发被 Cloudflare 限制为 6，检测是串行逐条跑，全量 1.2 万条约需 4–7 小时，属正常。<br>
+    · 列表里标 <code>https://</code> 的代理若本身部署在 Cloudflare IP 段，平台不允许 Worker 直连，会被判为不可用。<br>
+    · 出口地区查询走 ip-api 免费额度（每分钟 1 批 100 个 IP），极端情况下部分代理会先显示「未知」，下一分钟补齐。
+  </div>
+</div>
+</body>
+</html>

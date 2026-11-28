@@ -115,5 +115,143 @@ class TestDiscoverOnce(unittest.TestCase):
         self.assertTrue(all(s in (P.DISCOVER_SEARCH_SLEEP, P.DISCOVER_README_SLEEP) for s in sleeps))
 
 
+class TestAiRetry(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.mkdtemp(prefix="ppr-ai-")
+        self.conn = P.db_connect(os.path.join(tmp, "t.db"))
+        P.init_db(self.conn)
+
+    def test_setting_clamped(self):
+        self.assertEqual(P.ai_retries(self.conn), P.DEFAULT_AI_RETRIES)
+        P.set_setting(self.conn, "ai_retries", "9")
+        self.assertEqual(P.ai_retries(self.conn), P.MAX_AI_RETRIES)
+        P.set_setting(self.conn, "ai_retries", "-3")
+        self.assertEqual(P.ai_retries(self.conn), 0)
+        P.set_setting(self.conn, "ai_retries", "abc")
+        self.assertEqual(P.ai_retries(self.conn), P.DEFAULT_AI_RETRIES)
+
+    def test_retry_until_success(self):
+        sleeps = []
+        seq = [
+            (["x"], False, "HTTP 503 busy", True),
+            (["x"], False, "超时：timed out", True),
+            (["纽约"], True, "", False),
+        ]
+        with mock.patch.object(P, "_ai_translate_attempt", side_effect=seq), \
+             mock.patch.object(P.time, "sleep", side_effect=lambda s: sleeps.append(s)):
+            out, ok, err, attempts = P._geo_translate_request(
+                ["New York"], "https://api.x/v1", "k", "m", retries=2
+            )
+        self.assertTrue(ok)
+        self.assertEqual(out, ["纽约"])
+        self.assertEqual(attempts, 3)
+        self.assertEqual(len(sleeps), 2)
+        self.assertLess(sleeps[0], sleeps[1])  # 指数退避
+
+    def test_config_error_not_retried(self):
+        sleeps = []
+        with mock.patch.object(P, "_ai_translate_attempt",
+                               return_value=(["A"], False, "HTTP 401 bad key", False)), \
+             mock.patch.object(P.time, "sleep", side_effect=lambda s: sleeps.append(s)):
+            out, ok, err, attempts = P._geo_translate_request(
+                ["A"], "https://api.x/v1", "k", "m", retries=3
+            )
+        self.assertFalse(ok)
+        self.assertEqual(attempts, 1)
+        self.assertEqual(sleeps, [])
+        self.assertIn("401", err)
+
+    def test_zero_retries(self):
+        with mock.patch.object(P, "_ai_translate_attempt",
+                               return_value=(["A"], False, "HTTP 500 boom", True)):
+            out, ok, err, attempts = P._geo_translate_request(
+                ["A"], "https://api.x/v1", "k", "m", retries=0
+            )
+        self.assertFalse(ok)
+        self.assertEqual(attempts, 1)
+        self.assertNotIn("已重试", err)
+
+    def test_exhausted_reports_attempts(self):
+        with mock.patch.object(P, "_ai_translate_attempt",
+                               return_value=(["A"], False, "HTTP 502 bad gateway", True)), \
+             mock.patch.object(P.time, "sleep", return_value=None):
+            out, ok, err, attempts = P._geo_translate_request(
+                ["A"], "https://api.x/v1", "k", "m", retries=2
+            )
+        self.assertFalse(ok)
+        self.assertEqual(attempts, 3)
+        self.assertIn("已重试 2 次", err)
+
+    def test_http_status_classification(self):
+        def raise_http(code):
+            def fake(req, timeout=None):
+                raise P.urllib.error.HTTPError(req.full_url, code, "err", {}, None)
+            return fake
+
+        for code, want in ((503, True), (429, True), (408, True), (500, True),
+                           (401, False), (403, False), (404, False), (400, False)):
+            with mock.patch.object(P.urllib.request, "urlopen", side_effect=raise_http(code)):
+                out, ok, err, retryable = P._ai_translate_attempt(
+                    ["A"], "https://api.x/v1", "k", "m", 5
+                )
+            self.assertFalse(ok)
+            self.assertEqual(retryable, want, "HTTP %d" % code)
+            self.assertIn("HTTP %d" % code, err)
+
+    def test_429_waits_longer(self):
+        self.assertGreaterEqual(P._ai_retry_delay(0, "HTTP 429 too many"), 3.0)
+        self.assertLessEqual(P._ai_retry_delay(9, "HTTP 500 x"), P.AI_RETRY_MAX_SLEEP)
+
+    def test_votes_setting_clamped(self):
+        self.assertEqual(P.ai_votes(self.conn), 1)
+        P.set_setting(self.conn, "ai_votes", "9")
+        self.assertEqual(P.ai_votes(self.conn), 5)
+        P.set_setting(self.conn, "ai_votes", "0")
+        self.assertEqual(P.ai_votes(self.conn), 1)
+        P.set_setting(self.conn, "ai_votes", "x")
+        self.assertEqual(P.ai_votes(self.conn), 1)
+
+    def test_consensus_majority(self):
+        chosen, agreed = P._consensus_places([
+            ["纽约", "东京", "伦敦"],
+            ["1. 纽约", "东京", "巴黎"],
+            ["纽约", "Tokyo", "伦敦"],
+        ])
+        self.assertEqual(chosen, ["纽约", "东京", "伦敦"])
+        self.assertEqual(agreed, 3)
+
+    def test_consensus_no_majority_uses_first(self):
+        chosen, agreed = P._consensus_places([["甲"], ["乙"], ["丙"]])
+        self.assertEqual(chosen, ["甲"])
+        self.assertEqual(agreed, 0)
+
+    def test_consensus_two_samples_need_both(self):
+        chosen, agreed = P._consensus_places([["甲"], ["乙"]])
+        self.assertEqual(chosen, ["甲"])
+        self.assertEqual(agreed, 0)
+
+    def test_resolve_places_votes(self):
+        for k, v in (("ai_base_url", "https://api.x/v1"), ("ai_api_key", "k"),
+                     ("ai_model", "m"), ("ai_votes", "3"), ("ai_retries", "0")):
+            P.set_setting(self.conn, k, v)
+        seq = [(["纽约"], True, "", 1), (["紐約"], True, "", 1), (["纽约"], True, "", 1)]
+        with mock.patch.object(P, "_geo_translate_request", side_effect=seq) as m:
+            got = P._resolve_places(self.conn, [("US", "New York", "")])
+        self.assertEqual(m.call_count, 3)  # 3 次采样
+        self.assertEqual(got.get("New York"), "纽约")  # 2/3 一致
+        row = self.conn.execute("SELECT zh FROM geo_zh WHERE src='New York'").fetchone()
+        self.assertEqual(row["zh"], "纽约")
+
+    def test_resolve_places_partial_samples(self):
+        """采样 1 成功、第 2 次彻底失败：用已拿到的样本，不整批丢弃。"""
+        for k, v in (("ai_base_url", "https://api.x/v1"), ("ai_api_key", "k"),
+                     ("ai_model", "m"), ("ai_votes", "3"), ("ai_retries", "0")):
+            P.set_setting(self.conn, k, v)
+        seq = [(["东京"], True, "", 1), (["x"], False, "HTTP 502", 1)]
+        with mock.patch.object(P, "_geo_translate_request", side_effect=seq):
+            got = P._resolve_places(self.conn, [("JP", "Tokyo", "")])
+        self.assertEqual(got.get("Tokyo"), "东京")
+
+
 if __name__ == "__main__":
     unittest.main()

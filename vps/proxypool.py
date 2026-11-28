@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.3.9"
+VERSION = "2.4.0"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -294,6 +294,85 @@ def discover_stale_days(conn):
         return min(60, max(1, int(get_setting(conn, "discover_stale_days", "7"))))
     except (TypeError, ValueError, OverflowError):
         return 7
+
+
+# ---------------------------------------------------------------- AI 翻译配置
+DEFAULT_AI_RETRIES = 2
+MAX_AI_RETRIES = 5
+# 稳定校验：同一批地名调用几次、再对结果做多数表决。1 = 不校验。
+DEFAULT_AI_VOTES = 1
+MAX_AI_VOTES = 5
+# 只有这些状态码才值得再试一次：限流和上游抖动过一会儿可能就好。
+# 400/401/403/404/422 是密钥、模型名、地址本身的问题，重试只会白烧额度。
+AI_RETRY_STATUS = {408, 409, 425, 429, 500, 502, 503, 504, 520, 522, 523, 524, 529}
+AI_RETRY_BASE_SLEEP = 1.0
+AI_RETRY_MAX_SLEEP = 8.0
+
+
+def ai_retries(conn):
+    """AI 翻译失败后的重试次数：0 表示不重试，上限 5。"""
+    try:
+        return min(MAX_AI_RETRIES, max(0, int(get_setting(conn, "ai_retries", str(DEFAULT_AI_RETRIES)))))
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_AI_RETRIES
+
+
+def ai_votes(conn):
+    """每个地名要拿到几次成功返回再比对：1 表示不校验，上限 5。"""
+    try:
+        return min(MAX_AI_VOTES, max(1, int(get_setting(conn, "ai_votes", str(DEFAULT_AI_VOTES)))))
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_AI_VOTES
+
+
+def _consensus_places(samples):
+    """多次成功返回做多数表决。samples 是等长的译文列表。
+
+    每个位置取出现次数过半（> 实际样本数的一半）的译法；
+    没有过半的就用第一次成功的结果，保证不会因为模型各说各话而丢词。
+    返回 (chosen_list, agreed_count)。
+    """
+    if not samples:
+        return [], 0
+    if len(samples) == 1:
+        return list(samples[0]), len(samples[0])
+    need = len(samples) // 2 + 1
+    width = max(len(s) for s in samples)
+    chosen = []
+    agreed = 0
+    for i in range(width):
+        counts = {}
+        order = []
+        for s in samples:
+            v = (s[i] if i < len(s) else "") or ""
+            # 模型有时带「1.」前缀，投票前先归一化，否则会当成两个不同答案
+            v = re.sub(r"^\s*\d+[.、)]\s*", "", v.strip())
+            v = v.strip().strip('"').strip("'").strip()
+            if not v:
+                continue
+            if v not in counts:
+                counts[v] = 0
+                order.append(v)
+            counts[v] += 1
+        if not order:
+            chosen.append("")
+            continue
+        best = max(order, key=lambda x: counts[x])
+        if counts[best] >= need:
+            agreed += 1
+            chosen.append(best)
+        else:
+            fallback = re.sub(r"^\s*\d+[.、)]\s*", "", (samples[0][i] if i < len(samples[0]) else "").strip())
+            chosen.append(fallback.strip() or best)
+    return chosen, agreed
+
+
+def _ai_retry_delay(attempt, err):
+    """指数退避 1s / 2s / 4s…（上限 8s）；撞限流时至少等 3 秒。"""
+    delay = min(AI_RETRY_MAX_SLEEP, AI_RETRY_BASE_SLEEP * (2 ** attempt))
+    if str(err).startswith("HTTP 429"):
+        delay = max(delay, 3.0)
+    return delay
 
 
 # 默认搜集关键词：一行一个在设置页可改；这里只做老库/空配置的兜底
@@ -654,14 +733,8 @@ def parse_line(line):
 # ---------------------------------------------------------------- 归属地
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
-def _geo_translate_request(texts, base_url, api_key, model, timeout=30):
-    """批量调用兼容 OpenAI 接口的模型翻译一批英文地名。返回 (translated_list, ok, err)。
-    base_url / api_key / model 任意为空时直接返回原文且 ok=False。
-    """
-    if not (base_url and api_key and model):
-        return texts, False, "Base URL、密钥、模型都要填"
-    # 有的用户会把整段 "Bearer xxx" 粘进来，去掉前缀避免变成 "Bearer Bearer xxx"
-    api_key = re.sub(r"^\s*Bearer\s+", "", str(api_key), flags=re.I).strip().strip('"').strip("'")
+def _ai_translate_attempt(texts, base_url, api_key, model, timeout):
+    """单次调用。返回 (translated_list, ok, err, retryable)。"""
     try:
         payload = {
             "model": model,
@@ -683,8 +756,15 @@ def _geo_translate_request(texts, base_url, api_key, model, timeout=30):
             "Accept": "application/json",
         })
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            result = json.loads(resp.read().decode("utf-8", "replace"))
-        choices = result.get("choices", [])
+            raw = resp.read().decode("utf-8", "replace")
+        try:
+            result = json.loads(raw)
+        except ValueError:
+            # 网关偶尔回一段 HTML 维护页，等一会儿再试通常就好了
+            return texts, False, "返回不是 JSON：%s" % raw.strip()[:160], True
+        choices = result.get("choices") or []
+        if not choices:
+            return texts, False, "接口返回里没有 choices，检查模型名", True
         out = []
         for c in choices:
             msg = c.get("message", {}).get("content", "") or ""
@@ -696,18 +776,57 @@ def _geo_translate_request(texts, base_url, api_key, model, timeout=30):
         # 未命中的保留原文
         while len(out) < len(texts):
             out.append(texts[len(out)])
-        if not choices:
-            return texts, False, "接口返回里没有 choices，检查模型名"
-        return out, True, ""
+        return out, True, "", False
     except urllib.error.HTTPError as e:
         body = ""
         try:
             body = e.read().decode("utf-8", "replace")[:300]
         except Exception:
             pass
-        return texts, False, "HTTP %s %s" % (e.code, body)
+        # 401/403/404 这类是配置问题，重试没意义
+        return texts, False, ("HTTP %s %s" % (e.code, body.strip())).strip(), e.code in AI_RETRY_STATUS
+    except (TimeoutError, socket.timeout) as e:
+        return texts, False, "超时：%s" % (str(e) or "无响应"), True
+    except urllib.error.URLError as e:
+        return texts, False, "网络错误：%s" % (getattr(e, "reason", e),), True
+    except OSError as e:
+        # 连接被重置、对端提前断开等，属于可恢复
+        return texts, False, "网络错误：%s" % e, True
     except Exception as e:
-        return texts, False, str(e)[:300]
+        return texts, False, str(e)[:300], False
+
+
+def _geo_translate_request(texts, base_url, api_key, model, timeout=30, retries=None):
+    """批量调用兼容 OpenAI 接口的模型翻译一批英文地名。
+    返回 (translated_list, ok, err, attempts)；retries 是失败后的重试次数。
+    base_url / api_key / model 任意为空时直接返回原文且 ok=False。
+    """
+    if not (base_url and api_key and model):
+        return texts, False, "Base URL、密钥、模型都要填", 0
+    # 有的用户会把整段 "Bearer xxx" 粘进来，去掉前缀避免变成 "Bearer Bearer xxx"
+    api_key = re.sub(r"^\s*Bearer\s+", "", str(api_key), flags=re.I).strip().strip('"').strip("'")
+    try:
+        retries = max(0, min(MAX_AI_RETRIES, int(retries if retries is not None else DEFAULT_AI_RETRIES)))
+    except (TypeError, ValueError, OverflowError):
+        retries = DEFAULT_AI_RETRIES
+
+    attempts = 0
+    err = ""
+    for i in range(retries + 1):
+        attempts = i + 1
+        out, ok, err, retryable = _ai_translate_attempt(texts, base_url, api_key, model, timeout)
+        if ok:
+            if attempts > 1:
+                sys.stderr.write("[geo] AI 翻译第 %d 次尝试成功\n" % attempts)
+            return out, True, "", attempts
+        if not retryable or i >= retries:
+            break
+        delay = _ai_retry_delay(i, err)
+        sys.stderr.write("[geo] AI 翻译失败，%.1fs 后重试（%d/%d）：%s\n" % (delay, i + 1, retries, err))
+        time.sleep(delay)
+    if attempts > 1:
+        err = "%s（已重试 %d 次）" % (err, attempts - 1)
+    return texts, False, err, attempts
 
 
 def _needs_translate(text, cc):
@@ -747,17 +866,36 @@ def _resolve_places(conn, pairs):
     key = get_setting(conn, "ai_api_key", "")
     model = get_setting(conn, "ai_model", "")
     if todo and base and key and model:
+        # 重试次数、采样次数都用设置页里的值
+        retries = ai_retries(conn)
+        votes = ai_votes(conn)
         for i in range(0, len(todo), 40):
             chunk = todo[i : i + 40]
-            out, ok, err = _geo_translate_request(chunk, base, key, model)
-            if not ok:
-                # 接口失败就整轮不翻，保留英文，避免反复打接口
-                sys.stderr.write("[geo] AI 翻译失败：%s\n" % err)
+            samples = []
+            for v in range(votes):
+                out, ok, err, attempts = _geo_translate_request(chunk, base, key, model, retries=retries)
+                if ok:
+                    samples.append(out)
+                    continue
+                # 第 v+1 次采样失败：已经有样本就先用已有的，一次都没有就整轮不翻
+                sys.stderr.write(
+                    "[geo] AI 翻译第 %d/%d 次采样失败（共 %d 次尝试）：%s\n" % (v + 1, votes, attempts, err)
+                )
                 break
+            if not samples:
+                sys.stderr.write("[geo] 本轮跳过翻译，地名保留英文\n")
+                break
+            if len(samples) > 1:
+                out, agreed = _consensus_places(samples)
+                sys.stderr.write(
+                    "[geo] %d 次采样比对：%d/%d 项达到多数一致\n" % (len(samples), agreed, len(chunk))
+                )
+            else:
+                out = samples[0]
             for src, zh in zip(chunk, out):
                 zh = (zh or "").strip()
                 # 模型可能返回「1. 莫尔黑德城」这种带序号的，去掉前缀
-                zh = re.sub(r"^\s*\d+[.、)]\s*", "", zh)
+                zh = re.sub(r"^\s*\d+[.、)]\s*", "", zh).strip()
                 if zh and zh != src and CJK_RE.search(zh):
                     conn.execute(
                         "INSERT OR REPLACE INTO geo_zh (src, zh, updated_at) VALUES (?,?,?)",
@@ -2132,6 +2270,8 @@ class Handler(BaseHTTPRequestHandler):
                     "aiBaseUrl": get_setting(self.conn, "ai_base_url", ""),
                     "aiModel": get_setting(self.conn, "ai_model", ""),
                     "aiKeySet": bool(get_setting(self.conn, "ai_api_key", "")),
+                    "aiRetries": ai_retries(self.conn),
+                    "aiVotes": ai_votes(self.conn),
                     "lastDiscover": dict(row) if (row := self.conn.execute(
                         "SELECT * FROM discover_log WHERE status<>'running' ORDER BY id DESC LIMIT 1"
                     ).fetchone()) else None,
@@ -2270,12 +2410,22 @@ class Handler(BaseHTTPRequestHandler):
             base = str(body.get("aiBaseUrl") or get_setting(self.conn, "ai_base_url", "")).strip().rstrip("/")
             key = str(body.get("aiApiKey") or get_setting(self.conn, "ai_api_key", "")).strip()
             model = str(body.get("aiModel") or get_setting(self.conn, "ai_model", "")).strip()
+            try:
+                retries = int(body["aiRetries"]) if "aiRetries" in body else ai_retries(self.conn)
+            except (TypeError, ValueError, OverflowError):
+                retries = ai_retries(self.conn)
             if not (base and key and model):
                 return self._json({"ok": False, "error": "Base URL、密钥、模型都要填"})
-            out, ok, err = _geo_translate_request(["New York", "Tokyo", "London"], base, key, model)
+            out, ok, err, attempts = _geo_translate_request(
+                ["New York", "Tokyo", "London"], base, key, model, retries=retries
+            )
             if not ok:
-                return self._json({"ok": False, "error": err or "调用失败"})
-            return self._json({"ok": True, "sample": " / ".join(x for x in out[:3] if x)})
+                return self._json({"ok": False, "error": err or "调用失败", "attempts": attempts})
+            return self._json({
+                "ok": True,
+                "sample": " / ".join(x for x in out[:3] if x),
+                "attempts": attempts,
+            })
 
         if path == "/api/stop":
             ev = RUNNING.get("stop")
@@ -2365,6 +2515,18 @@ class Handler(BaseHTTPRequestHandler):
                 set_setting(self.conn, "ai_base_url", v)
             if "aiModel" in body:
                 set_setting(self.conn, "ai_model", str(body.get("aiModel") or "").strip()[:120])
+            if "aiRetries" in body:
+                try:
+                    n = min(MAX_AI_RETRIES, max(0, int(body["aiRetries"])))
+                except (TypeError, ValueError, OverflowError):
+                    n = DEFAULT_AI_RETRIES
+                set_setting(self.conn, "ai_retries", str(n))
+            if "aiVotes" in body:
+                try:
+                    n = min(MAX_AI_VOTES, max(1, int(body["aiVotes"])))
+                except (TypeError, ValueError, OverflowError):
+                    n = DEFAULT_AI_VOTES
+                set_setting(self.conn, "ai_votes", str(n))
             # 密钥只写不读：留空表示保持原值，传 __clear__ 才清空
             if "aiApiKey" in body:
                 v = str(body.get("aiApiKey") or "").strip()

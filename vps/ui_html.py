@@ -301,6 +301,18 @@ APP_BODY = r"""
           <button id="saveAi">保存</button>
           <button id="testAi">测试</button>
         </div>
+        <div class="row">
+          <span class="lab">翻译重试</span>
+          <input id="aiRetries" type="number" min="0" max="5" step="1" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:80px">
+          <button id="saveAiRetries">保存</button>
+          <span class="muted" style="font-size:12px">失败后重试几次（0–5，默认 2）。只重试超时、断连、429、5xx，间隔 1/2/4 秒；401/403/404 不重试。</span>
+        </div>
+        <div class="row">
+          <span class="lab">结果校验</span>
+          <input id="aiVotes" type="number" min="1" max="5" step="1" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:80px">
+          <button id="saveAiVotes">保存</button>
+          <span class="muted" style="font-size:12px">成功几次再比对（1–5，默认 1 = 不校验）。3 = 调 3 次，取 ≥2 次一致的译法，无过半用首次结果；越多越慢越费额度。</span>
+        </div>
         <div class="muted" style="font-size:12px;margin-top:4px">用 OpenAI 兼容接口把英文省/市翻成中文（如 <code>/v1/chat/completions</code>）。填了才会翻译，留空则保持英文；同一个地名只翻一次，结果缓存在本地。密钥只写不读，页面上不会回显。</div>
         <div class="row" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border)">
           <input id="oldPw" type="password" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" placeholder="原密码" style="width:140px">
@@ -462,6 +474,8 @@ function loadState(){
     el('discoverQueries').value=d.discoverQueries||'';
     el('aiBaseUrl').value=d.aiBaseUrl||'';
     el('aiModel').value=d.aiModel||'';
+    el('aiRetries').value=(d.aiRetries===undefined||d.aiRetries===null)?2:d.aiRetries;
+    el('aiVotes').value=(d.aiVotes===undefined||d.aiVotes===null)?1:d.aiVotes;
     el('aiApiKey').value='';
     el('aiApiKey').placeholder=d.aiKeySet?'已配置，留空不改':'密钥（留空不改）';
     var nq=(d.discoverQueries||'').split('\n').filter(Boolean).length;
@@ -776,17 +790,26 @@ el('saveDiscoverQueries').onclick=function(){saveQueries(el('discoverQueries').v
 el('resetDiscoverQueries').onclick=function(){el('discoverQueries').value='';saveQueries('','已恢复默认关键词');};
 el('saveAi').onclick=function(){
   api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
-    aiBaseUrl:el('aiBaseUrl').value,aiApiKey:el('aiApiKey').value,aiModel:el('aiModel').value
+    aiBaseUrl:el('aiBaseUrl').value,aiApiKey:el('aiApiKey').value,aiModel:el('aiModel').value,
+    aiRetries:Number(el('aiRetries').value||0),aiVotes:Number(el('aiVotes').value||1)
   })}).then(function(){el('aiApiKey').value='';loadState();toast('已保存 AI 配置');});
 };
+el('saveAiRetries').onclick=function(){
+  saveSetting({aiRetries:Number(el('aiRetries').value||0)},'已保存重试次数');
+};
+el('saveAiVotes').onclick=function(){
+  saveSetting({aiVotes:Number(el('aiVotes').value||1)},'已保存结果校验次数');
+};
 el('testAi').onclick=function(){
-  var btn=el('testAi');btn.disabled=true;
+  var btn=el('testAi');btn.disabled=true;btn.textContent='测试中';
   api('/api/ai-test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
-    aiBaseUrl:el('aiBaseUrl').value,aiApiKey:el('aiApiKey').value,aiModel:el('aiModel').value
+    aiBaseUrl:el('aiBaseUrl').value,aiApiKey:el('aiApiKey').value,aiModel:el('aiModel').value,
+    aiRetries:Number(el('aiRetries').value||0)
   })}).then(function(d){
-    btn.disabled=false;
-    toast(d.ok?('翻译正常：'+d.sample):(d.error||'测试失败'));
-  }).catch(function(){btn.disabled=false;toast('测试失败');});
+    btn.disabled=false;btn.textContent='测试';
+    var tries=d.attempts?('（尝试 '+d.attempts+' 次）'):'';
+    toast(d.ok?('翻译正常'+tries+'：'+d.sample):((d.error||'测试失败')+tries));
+  }).catch(function(){btn.disabled=false;btn.textContent='测试';toast('测试失败');});
 };
 el('discoverNow').onclick=function(){
   var btn=el('discoverNow');btn.disabled=true;

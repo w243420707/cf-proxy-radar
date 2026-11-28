@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -657,7 +657,11 @@ def scheduler(conn):
 
 
 # ---------------------------------------------------------------- WebUI
-from ui_html import LOGIN_HTML, APP_HTML  # noqa: E402
+from ui_html import LOGIN_HTML as _LOGIN_HTML, APP_HTML as _APP_HTML  # noqa: E402
+
+# 版本号只在 VERSION 里维护一份；页面用它渲染页脚，方便肉眼确认更新是否真的生效
+LOGIN_HTML = _LOGIN_HTML.replace("__APP_VERSION__", VERSION)
+APP_HTML = _APP_HTML.replace("__APP_VERSION__", VERSION)
 
 
 class Handler(BaseHTTPRequestHandler):

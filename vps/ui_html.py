@@ -61,24 +61,23 @@ header{position:sticky;top:0;z-index:30;background:color-mix(in srgb,var(--bg) 9
 .pill .led{width:6px;height:6px;border-radius:50%;background:var(--muted)}
 .pill.run .led{background:var(--accent);animation:pulse 1.4s infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
-.layout{display:grid;grid-template-columns:206px minmax(0,1fr);max-width:1240px;margin:0 auto;min-height:calc(100vh - 57px)}
-.sidebar{border-right:1px solid var(--border);padding:18px 12px;position:sticky;top:57px;height:calc(100vh - 57px)}
-.nav{display:flex;flex-direction:column;gap:2px}
-.nav button{text-align:left;border:none;background:transparent;padding:9px 12px;border-radius:8px;color:var(--muted);font-size:13.5px}
+.layout{display:block}
+.nav{display:flex;gap:2px;margin-left:4px}
+.nav button{border:none;background:transparent;padding:7px 12px;border-radius:8px;color:var(--muted);font-size:13.5px}
 .nav button:hover{background:var(--surface-2);color:var(--text)}
 .nav button.on{background:var(--accent-soft);color:var(--text);font-weight:500}
-.content{padding:24px 26px 90px;min-width:0}
+.content{max-width:1240px;margin:0 auto;padding:26px 26px 90px;min-width:0}
 @media(max-width:820px){
-  .layout{grid-template-columns:1fr}
-  .sidebar{position:sticky;top:57px;height:auto;border-right:none;border-bottom:1px solid var(--border);padding:8px 12px;background:var(--bg);z-index:20}
-  .nav{flex-direction:row;overflow:auto}
-  .nav button{white-space:nowrap;padding:8px 10px}
+  .hd{flex-wrap:wrap;row-gap:8px}
+  .nav{order:3;width:100%;margin:0;overflow:auto}
+  .nav button{white-space:nowrap;padding:7px 10px}
   .content{padding:18px 14px 70px}
 }
 h1{font-size:20px;font-weight:500;margin:0 0 4px;letter-spacing:-.01em}
 h2{font-size:14px;font-weight:500;margin:24px 0 10px;display:flex;align-items:center;gap:8px}
 h2 .n{color:var(--muted);font-weight:400;font-size:12px}
 .sub{color:var(--muted);font-size:12.5px;margin:0 0 18px}
+.ver{color:var(--muted);font-size:11.5px;margin:26px 0 0;text-align:center;opacity:.75}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg);padding:14px 16px}
 .status{display:flex;flex-wrap:wrap;align-items:center;gap:14px}
 .status .grow{flex:1;min-width:220px}
@@ -245,6 +244,7 @@ APP_BODY = r"""
         </div>
       </div>
       <div class="panel hide" id="tab-runs"><div id="runsList" class="muted">加载中…</div></div>
+      <p class="ver">Proxy Pool Radar v__APP_VERSION__ · 更新后请确认这里版本号变了</p>
     </section>
   </main>
 </div>

@@ -9,6 +9,7 @@ SERVICE="/etc/systemd/system/${APP_NAME}.service"
 CONF="${APP_DIR}/config.env"
 PORT_DEFAULT=8787
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SRC_DIR}/.." && pwd)"
 # shellcheck source=/dev/null
 [ -f "${SRC_DIR}/caddy_cert.sh" ] && . "${SRC_DIR}/caddy_cert.sh"
 
@@ -69,6 +70,10 @@ copy_files() {
   fi
   install -m 644 "$here/proxypool.py" "$APP_DIR/proxypool.py"
   install -m 644 "$here/ui_html.py" "$APP_DIR/ui_html.py"
+}
+
+deployed_version() {
+  grep -m1 '^VERSION = ' "${APP_DIR}/proxypool.py" 2>/dev/null | cut -d'"' -f2
 }
 
 make_service() {
@@ -164,16 +169,36 @@ do_update() {
   say "${C_ACC}更新 Proxy Pool Radar${C_RESET}"
   hr
 
-  if [ -d "${APP_DIR}/.git" ]; then
-    say "检测到 git 仓库，执行 git pull…"
-    git -C "$APP_DIR" pull --ff-only || warn "git pull 失败，改用本地文件覆盖"
+  local local_only=0
+  [ "${2:-}" = "--local" ] && local_only=1
+
+  # 只有 vps/ 的上一级才是 git 仓库；APP_DIR(/opt/proxypool) 只是部署目标目录，
+  # 所以不能拿 APP_DIR 判断——那样永远判定为「非 git 仓库」，更新等于原地复制旧文件。
+  if [ -d "${REPO_DIR}/.git" ]; then
+    if [ "$local_only" = "1" ]; then
+      warn "已指定 --local：跳过 git pull，直接部署当前目录的代码"
+    else
+      say "拉取源码：git -C ${REPO_DIR} pull --ff-only"
+      if ! git -C "$REPO_DIR" pull --ff-only; then
+        err "git pull 失败，代码没有更新（私有仓库需要凭据，或本地有未提交改动）"
+        say "  排查：git -C ${REPO_DIR} status && git -C ${REPO_DIR} remote -v"
+        say "  确认无误后可用本地代码覆盖：bash $0 update --local"
+        exit 1
+      fi
+    fi
+  else
+    warn "未找到 git 仓库（${REPO_DIR}/.git），直接部署当前目录的代码"
   fi
 
+  local before
+  before="$(deployed_version)"
   copy_files
   systemctl restart "$APP_NAME"
   sleep 2
   if systemctl is-active --quiet "$APP_NAME"; then
+    say "版本：${before:-无} → ${C_OK}$(deployed_version)${C_RESET}"
     ok "已更新并重启（数据保留）"
+    say "${C_DIM}打开设置页，最底部应显示对应版本号；对不上说明没更新成功${C_RESET}"
   else
     err "重启失败：journalctl -u ${APP_NAME} -n 50 --no-pager"
   fi
@@ -266,7 +291,7 @@ menu() {
   while true; do
     load_conf
     say ""
-    say "${C_ACC}Proxy Pool Radar${C_RESET} ${C_DIM}v2.0.1${C_RESET}"
+    say "${C_ACC}Proxy Pool Radar${C_RESET} ${C_DIM}v2.0.2${C_RESET}"
     hr
     say "  1) 安装"
     say "  2) 更新"
@@ -291,7 +316,7 @@ menu() {
 if [ $# -gt 0 ]; then
   case "$1" in
     install) do_install ;;
-    update) do_update ;;
+    update) do_update "$@" ;;
     uninstall) do_uninstall ;;
     clean) do_clean ;;
     status) do_status ;;

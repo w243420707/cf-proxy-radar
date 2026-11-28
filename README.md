@@ -5,7 +5,7 @@
 
 | 方式 | 适合 | 状态 |
 |---|---|---|
-| **VPS 版（推荐）** | 有台 Linux 小鸡，想跑全量、想稳 | v2.0.1，单文件 Python，零第三方依赖 |
+| **VPS 版（推荐）** | 有台 Linux 小鸡，想跑全量、想稳 | v2.0.2，单文件 Python，零第三方依赖 |
 | Cloudflare Worker 版 | 没有服务器，只想白嫖 | v1.0.2，受免费额度限制，见下方说明 |
 
 ---
@@ -43,7 +43,7 @@ sudo bash install.sh
 | 操作 | 行为 |
 |---|---|
 | **安装** | 建 `/opt/proxypool`、初始化 SQLite、写 systemd 服务、开机自启、（可选）配 Caddy 证书 |
-| **更新** | 用新代码覆盖程序文件，重启服务，**数据库和密码保留** |
+| **更新** | 先 `git pull` 拉源码，再覆盖程序文件、重启服务，**数据库和密码保留** |
 | **卸载** | 停服务、删 systemd 单元；会单独问是否连数据一起删 |
 | **清理缓存** | 清空归属地缓存、删 14 轮以前的历史结果、`VACUUM` 收缩数据库，然后重启服务 |
 
@@ -52,6 +52,15 @@ sudo bash install.sh
 ```bash
 sudo bash install.sh install | update | uninstall | clean | status
 ```
+
+`update` 会在**仓库根目录**（`vps/` 的上一级）执行 `git pull --ff-only`；拉不到就报错退出，不再假装成功。确实想用本地现有代码覆盖时加 `--local`：
+
+```bash
+sudo bash install.sh update            # 先拉源码，再部署
+sudo bash install.sh update --local    # 跳过 git，直接部署当前目录
+```
+
+更新完打开「设置」页，最底部有一行 `Proxy Pool Radar vX.Y.Z`——**版本号变了才算真的更新了**。
 
 ### HTTPS 与证书续期
 
@@ -161,6 +170,7 @@ python3 /opt/proxypool/proxypool.py --data /opt/proxypool/data.db --reset-passwo
 
 ## 更新日志
 
+- **v2.0.2**（2026-11-29）：修两个让「更新」失效的坑。① `install.sh update` 原来判断 `APP_DIR/.git`（`/opt/proxypool` 是部署目录、不是仓库），条件永远为假，`git pull` 从来没执行过，更新只是把旧文件原地复制了一遍；现改为在 `vps/` 的上一级仓库目录拉取，拉取失败直接报错退出，并新增 `--local` 显式跳过 git。② 上一版把导航挪进 header 时漏改 VPS 版样式（仍是 `206px + 1fr` 两列、`flex-direction:column`），导航仍竖排在左、正文被挤进窄列；现与 Worker 版对齐为顶部横向导航。设置页底部新增版本号，用来一眼确认更新是否生效。
 - **v2.0.1**（2026-11-29）：检测全面提速。串行探测改为分批并发（默认 80 并发 / 每批 400 条），单条超时 3s→1.5s，批量路径只打两个快目标；入库前先去重、结果与失败计数改成批量写库；连续失败 3 次的死号按 3–7 轮错开复测。实测 60 条真实代理一轮 12 秒（含归属地），并发机制本身对串行是 59.8×。设置页新增「并发数」，超时下限放宽到 500ms。
 - **v2.0.0**（2026-11-28）：新增 VPS 版。单文件 Python 服务（零第三方依赖）+ 交互式管理脚本（安装/更新/卸载/清缓存/状态）+ Caddy 自动 HTTPS 与自动续期 + 按国家导出纯文本订阅（`/all.txt`、`/US.txt`）。界面拆成仪表盘 / 可用代理 / 设置三页。
 - **v1.0.2**（2026-11-28）：Worker 版适配 CSV/JSON/API 多种代理源格式，新增 `parsers.js`。

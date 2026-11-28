@@ -1,0 +1,5 @@
+* text=auto eol=lf
+
+# 这些文件会直接在 Linux 上被 bash/python 执行，CRLF 会让脚本报 $'\r': command not found
+*.sh text eol=lf
+*.py text eol=lf

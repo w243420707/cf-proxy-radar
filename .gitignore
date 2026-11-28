@@ -6,3 +6,5 @@ __pycache__/
 *.pyc
 .DS_Store
 node_modules/
+# 本地工作台记忆/缓存，不进仓库
+.workbuddy/

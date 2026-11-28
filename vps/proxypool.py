@@ -37,7 +37,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.2.2"
+VERSION = "2.2.3"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -679,9 +679,13 @@ def subscription_run_id(conn):
     return current_run_id(conn, prefer_active=False)
 
 
-def subscription_nodes(conn):
-    """把本轮存活的普通代理 + 全类型节点合并成导出所需的内部结构。"""
-    rid = subscription_run_id(conn)
+def subscription_nodes(conn, rid=None):
+    """把本轮存活的普通代理 + 全类型节点合并成导出所需的内部结构。
+
+    rid 可显式指定：/all-basic.txt 在当前轮次没有传统协议时，会回退到
+    最近一轮有传统协议存活的数据，免得只因这轮全是分享链接节点就返回空。
+    """
+    rid = rid or subscription_run_id(conn)
     if not rid:
         return []
     nodes = []
@@ -1284,6 +1288,23 @@ class Handler(BaseHTTPRequestHandler):
             # 以前这里只读 run_results，导致仪表盘显示香港有 ss/vless 节点，
             # 但 /HK.txt 却是空的——那些节点写在 node_results 里。
             nodes = subscription_nodes(self.conn)
+            used_rid = subscription_run_id(self.conn)
+            if basic_only and not any(
+                n["proto"] in ("http", "https", "socks4", "socks5") for n in nodes
+            ):
+                # 这一轮只跑出分享链接节点时，/all-basic.txt 不该空着返回。
+                # 回退到最近一轮「确实有传统代理存活」的数据，跟订阅侧
+                # 「宁可给旧一点的完整结果」是同一套口径。
+                row = self.conn.execute(
+                    "SELECT MAX(r.run_id) rid FROM run_results r "
+                    "JOIN proxies p ON p.id=r.proxy_id "
+                    "JOIN runs s ON s.id=r.run_id "
+                    "WHERE r.alive=1 AND s.phase='done' "
+                    "AND p.proto IN ('http','https','socks4','socks5')"
+                ).fetchone()
+                if row and row["rid"]:
+                    used_rid = int(row["rid"])
+                    nodes = subscription_nodes(self.conn, used_rid)
             lines = []
             for n in nodes:
                 p = n["params"] or {}
@@ -1339,7 +1360,7 @@ class Handler(BaseHTTPRequestHandler):
                     suffix = ("#" + urllib.parse.quote(name)) if name else ""
                     lines.append("trojan://%s@%s:%d%s%s" % (secret, server, port, tail, suffix))
             body = "\n".join(lines)
-            extra = {"X-Node-Count": str(len(lines))}
+            extra = {"X-Node-Count": str(len(lines)), "X-Run-Id": str(used_rid)}
             return self._send(200, body, "text/plain; charset=utf-8", extra)
 
         if path in ("/sub/v2ray", "/sub/v2rayn", "/sub/clash", "/sub/singbox"):

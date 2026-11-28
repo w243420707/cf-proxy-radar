@@ -37,7 +37,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.1.9"
+VERSION = "2.2.0"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -1277,8 +1277,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, APP_HTML, "text/html; charset=utf-8")
             return self._send(200, LOGIN_HTML, "text/html; charset=utf-8")
 
-        if path == "/all.txt" or re.match(r"^/[A-Za-z]{2}\.txt$", path):
-            cc = None if path == "/all.txt" else path[1:3].upper()
+        if path in ("/all.txt", "/all-basic.txt") or re.match(r"^/[A-Za-z]{2}\.txt$", path):
+            basic_only = path == "/all-basic.txt"
+            cc = None if path in ("/all.txt", "/all-basic.txt") else path[1:3].upper()
             # 复用订阅节点集合：普通代理 + 全类型节点都在里面，按地区筛。
             # 以前这里只读 run_results，导致仪表盘显示香港有 ss/vless 节点，
             # 但 /HK.txt 却是空的——那些节点写在 node_results 里。
@@ -1290,6 +1291,10 @@ class Handler(BaseHTTPRequestHandler):
                 if cc and node_cc != cc:
                     continue
                 proto = n["proto"]
+                # /all-basic.txt 只给 http/https/socks4/socks5 四种，一行一个，
+                # 给只认传统代理格式的工具用；/all.txt 仍是全部协议。
+                if basic_only and proto not in ("http", "https", "socks4", "socks5"):
+                    continue
                 server = n["server"]
                 port = int(n["port"] or 0)
                 secret = n["secret"] or ""

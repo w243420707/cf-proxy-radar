@@ -131,6 +131,18 @@ tr:hover td{background:var(--surface-2)}
 .hide{display:none!important}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:26px;background:var(--surface);border:1px solid var(--accent);color:var(--text);padding:9px 16px;border-radius:99px;font-size:12.5px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:60}
 .toast.on{opacity:1}
+.sub-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin:24px 0 2px}
+.sub-head h2{margin:0}
+.sub-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(218px,1fr));gap:10px;margin-top:10px}
+.sub-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:13px 14px;display:flex;flex-direction:column;gap:7px;min-width:0;transition:border-color .15s,transform .15s}
+.sub-card:hover{border-color:var(--accent);transform:translateY(-1px)}
+.sub-card .fmt{align-self:flex-start;font-family:var(--mono);font-size:10px;letter-spacing:.06em;color:var(--accent);border:1px solid var(--border);border-radius:5px;padding:1px 6px}
+.sub-card .nm{font-size:14px;font-weight:500;line-height:1.3;word-break:break-word}
+.sub-card .ds{font-size:11.5px;color:var(--muted);min-height:17px}
+.sub-card .url{font-family:var(--mono);font-size:11.5px;color:var(--muted);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sub-card .url:hover{color:var(--accent)}
+.sub-card .act{display:flex;gap:6px;margin-top:2px}
+.sub-card .act button{flex:1;font-size:12px;padding:5px 8px}
 """
 
 LOGIN_HTML = (
@@ -214,16 +226,36 @@ APP_BODY = r"""
         <select id="region" class="hide" style="min-width:132px"><option value="">全部省份</option></select>
         <button id="exportBtn">导出全部</button>
       </div>
-      <div class="toolbar" style="margin-top:8px;flex-wrap:wrap">
-        <button id="copyV2raySub">复制V2rayn订阅链接</button>
-        <button id="copySingboxSub">复制singbox订阅链接</button>
-        <button id="copyClashSub">复制clash订阅链接</button>
-        <span class="muted" style="font-size:12px">点按钮会打开订阅内容并复制链接；也可用下面的地址直接导入客户端</span>
-      </div>
-      <div style="display:flex;flex-direction:column;gap:6px;margin:8px 0 10px;font-size:12px">
-        <div>V2rayN　<a href="/sub/v2ray" target="_blank" rel="noopener">/sub/v2ray</a></div>
-        <div>sing-box <a href="/sub/singbox" target="_blank" rel="noopener">/sub/singbox</a></div>
-        <div>Clash　　<a href="/sub/clash" target="_blank" rel="noopener">/sub/clash</a></div>
+      <div class="sub-head"><h2>订阅地址</h2><span class="muted" style="font-size:12px">点「打开并复制」会在新标签显示内容，同时复制地址；也可直接点下方地址查看</span></div>
+      <div class="sub-grid">
+        <div class="sub-card">
+          <span class="fmt">BASE64</span>
+          <div class="nm">V2rayN</div>
+          <div class="ds">全类型节点 · v2rayN / v2rayNG</div>
+          <a class="url" href="/sub/v2ray" target="_blank" rel="noopener">/sub/v2ray</a>
+          <div class="act"><button class="primary" id="copyV2raySub">打开并复制</button></div>
+        </div>
+        <div class="sub-card">
+          <span class="fmt">JSON</span>
+          <div class="nm">sing-box</div>
+          <div class="ds">全类型节点 · sing-box 1.8+</div>
+          <a class="url" href="/sub/singbox" target="_blank" rel="noopener">/sub/singbox</a>
+          <div class="act"><button class="primary" id="copySingboxSub">打开并复制</button></div>
+        </div>
+        <div class="sub-card">
+          <span class="fmt">YAML</span>
+          <div class="nm">Clash</div>
+          <div class="ds">全类型节点 · Clash / Meta</div>
+          <a class="url" href="/sub/clash" target="_blank" rel="noopener">/sub/clash</a>
+          <div class="act"><button class="primary" id="copyClashSub">打开并复制</button></div>
+        </div>
+        <div class="sub-card">
+          <span class="fmt">TXT · 一行一个</span>
+          <div class="nm">ALL-http-https-socks4-socks5</div>
+          <div class="ds">仅四种传统协议 · 不含全类型节点</div>
+          <a class="url" href="/all-basic.txt" target="_blank" rel="noopener">/all-basic.txt</a>
+          <div class="act"><button class="primary" id="copyBasicTxt">打开并复制</button></div>
+        </div>
       </div>
       <div class="tbl-wrap">
         <table>
@@ -572,9 +604,10 @@ function openAndCopySub(path,msg){
   window.open(location.origin+path,'_blank');
   copyText(location.origin+path,msg+'（已打开内容）');
 }
-el('copyV2raySub').onclick=function(){openAndCopySub('/sub/v2ray','已复制V2rayn订阅链接');};
-el('copySingboxSub').onclick=function(){openAndCopySub('/sub/singbox','已复制singbox订阅链接');};
-el('copyClashSub').onclick=function(){openAndCopySub('/sub/clash','已复制clash订阅链接');};
+el('copyV2raySub').onclick=function(){openAndCopySub('/sub/v2ray','已复制V2rayN订阅地址');};
+el('copySingboxSub').onclick=function(){openAndCopySub('/sub/singbox','已复制sing-box订阅地址');};
+el('copyClashSub').onclick=function(){openAndCopySub('/sub/clash','已复制Clash订阅地址');};
+el('copyBasicTxt').onclick=function(){openAndCopySub('/all-basic.txt','已复制传统代理 TXT 地址');};
 el('srcAdd').onclick=function(){
   var u=el('srcUrl').value.trim();if(!u)return;
   api('/api/sources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u})})

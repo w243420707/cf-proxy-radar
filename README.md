@@ -5,7 +5,7 @@
 
 | 方式 | 适合 | 状态 |
 |---|---|---|
-| **VPS 版（推荐）** | 有台 Linux 小鸡，想跑全量、想稳 | v2.0.9，单文件 Python，零第三方依赖 |
+| **VPS 版（推荐）** | 有台 Linux 小鸡，想跑全量、想稳 | v2.2.0，单文件 Python，零第三方依赖 |
 | Cloudflare Worker 版 | 没有服务器，只想白嫖 | v1.0.3，受免费额度限制，见下方说明 |
 
 ---
@@ -182,6 +182,7 @@ python3 /opt/proxypool/proxypool.py --data /opt/proxypool/data.db --reset-passwo
 
 ## 更新日志
 
+- **v2.2.0**（2026-11-29）：订阅区改版 + 新增传统协议 TXT 订阅。原来「可用代理」页的订阅是三个裸链接加全角空格对齐，观感差且信息不全；现在改成四张卡片，每张显示格式徽标（BASE64 / JSON / YAML / TXT）、用途说明、明文地址和一个「打开并复制」按钮，明暗两套主题下都能看清。新增第四张 `ALL-http-https-socks4-socks5` 卡片，对应新路由 `/all-basic.txt`：只输出 `http://` / `https://` / `socks4://` / `socks5://` 四种传统代理，一行一个，不含 vmess/vless/ss/trojan 等全类型节点，给只认传统格式的客户端用；`/all.txt` 仍是全部协议。
 - **v2.1.9**（2026-11-29）：用户反馈「订阅按钮点开是空的」「/HK.txt 空」。查证 `/sub/v2ray` 等三个订阅完全正常（103 节点、28KB），问题是交互：按钮原本只把订阅链接复制到剪贴板、不显示内容，看起来像没反应；而且截图是 v2.1.7 旧缓存。改动：① 三个按钮点击后同时**打开订阅内容新标签页**并复制链接，按钮下方新增三个明文订阅地址可直接点开/导入；② `/HK.txt` 等地区订阅原来只读 `run_results`（普通代理），不含全类型节点，现在复用 `subscription_nodes` 合并普通代理+全类型节点并按国家代码过滤；③ 顺带修 `subscription_nodes` 把中文国名（如「中国香港」）塞进 cc 字段的 bug——cc 现在优先用两字母代码，国旗和地区过滤才正确。验证：HK.txt 正确返回 2 个香港 ss 节点、US.txt 1 个、all.txt 全部。
 - **v2.1.8**（2026-11-29）：修 v2.1.7 之后分享链接节点仍全灭。`X-Diag` 从「启动超时」变成 `err=['username' x146]`，根因是 `_socks5_handshake()` 用 `proxy["username"]` / `proxy["password"]` 硬索引，而全类型节点走 mihomo 本地监听时构造的代理字典只有 `id/proto/host/port`、没有认证键——146 个节点全在握手第一步 KeyError。改成 `.get()` 容错（普通代理的认证分支行为不变）；认证/无认证两条分支均验证通过，并用本地假 socks5 服务端端到端验证 3 个节点全部判活并拿到出口 IP。
 - **v2.1.7**（2026-11-29）：修分享链接节点「解析入库 150 个、测活全灭」。`X-Diag` 显示 `sources=9 nodes=151 alive=0 results=146`，说明源加进来了、节点也解析入库了，卡在 mihomo 测活。根因是生成的 mihomo 配置里给 53 个 VLESS 节点写了 `alterId` / `cipher`——这是 VMess 专用字段，VLESS 没有，mihomo 会判整份配置非法而拒载，导致这一批所有 listener 都起不来（146 个全是「启动超时」）。参考 `beck-8/subs-check` 的做法（每节点独立构造、坏节点不连坐）后做了三层修复：① VLESS 不再输出 VMess 字段；② 去掉无全局 proxy 的 `mode: global`；③ `_probe_chunk` 在内核拒载整份配置时对半拆分重试，坏节点被单独隔离、其余节点正常测活；内核报错不再丢进 `/dev/null`，会带进 error；`X-Diag` 增加 error 分布，一次更新即可定位。已验证 8 节点中 1 坏节点只害自己、其余 7 个存活，真实源 53 个 VLESS 块字段干净。

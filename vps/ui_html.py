@@ -312,7 +312,11 @@ function loadState(){
     }else{
       el('phaseText').textContent='空闲';el('phasePill').classList.remove('run');
       el('runFill').style.width='100%';el('runPct').textContent='';
-      el('runLine').textContent=d.last?('上次运行 '+fmt(d.last.finished_at)+' · 存活 '+d.last.alive+' / '+d.last.checked):'尚未运行';
+      var msg=d.last?('上次运行 '+fmt(d.last.finished_at)+' · 存活 '+d.last.alive+' / '+d.last.checked):'尚未运行';
+      if(d.lastError&&(!d.last||d.lastError.id>d.last.id)){
+        msg+='　·　上一轮中断：'+(d.lastError.note||'未知原因');
+      }
+      el('runLine').textContent=msg;
       el('kAlive').textContent=d.last?d.last.alive:'—';
       el('kChecked').textContent=d.last?d.last.checked:'—';
     }

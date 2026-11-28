@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.0.2"
+VERSION = "2.0.3"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -133,6 +133,11 @@ def init_db(conn):
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(proxies)")}
     if "fail_streak" not in cols:
         conn.execute("ALTER TABLE proxies ADD COLUMN fail_streak INTEGER NOT NULL DEFAULT 0")
+    rcols = {r["name"] for r in conn.execute("PRAGMA table_info(runs)")}
+    if "updated_at" not in rcols:
+        # 心跳：每推进一批就写一次，用来判断一轮是不是已经死了
+        conn.execute("ALTER TABLE runs ADD COLUMN updated_at INTEGER")
+        conn.execute("UPDATE runs SET updated_at = COALESCE(finished_at, started_at) WHERE updated_at IS NULL")
     conn.commit()
 
 
@@ -499,7 +504,8 @@ def geo_lookup(ips, conn):
 def run_pipeline(conn, reason="manual"):
     started = int(time.time() * 1000)
     cur = conn.execute(
-        "INSERT INTO runs (started_at, phase, note) VALUES (?, 'ingest', ?)", (started, reason)
+        "INSERT INTO runs (started_at, phase, note, updated_at) VALUES (?, 'ingest', ?, ?)",
+        (started, reason, started),
     )
     conn.commit()
     run_id = cur.lastrowid
@@ -547,7 +553,8 @@ def run_pipeline(conn, reason="manual"):
         ).fetchall()
         rows = [r for r in all_rows if should_check(r, run_id)]
         conn.execute(
-            "UPDATE runs SET phase='check', total=? WHERE id=?", (len(rows), run_id)
+            "UPDATE runs SET phase='check', total=?, updated_at=? WHERE id=?",
+            (len(rows), int(time.time() * 1000), run_id),
         )
         conn.commit()
 
@@ -580,9 +587,14 @@ def run_pipeline(conn, reason="manual"):
                     )
             checked += len(batch)
             alive += len(ok_ids)
-            conn.execute("UPDATE runs SET checked=?, alive=? WHERE id=?", (checked, alive, run_id))
+            conn.execute(
+                "UPDATE runs SET checked=?, alive=?, updated_at=? WHERE id=?", (checked, alive, now, run_id)
+            )
             conn.commit()
-        conn.execute("UPDATE runs SET checked=?, alive=?, phase='geo' WHERE id=?", (checked, alive, run_id))
+        conn.execute(
+            "UPDATE runs SET checked=?, alive=?, phase='geo', updated_at=? WHERE id=?",
+            (checked, alive, int(time.time() * 1000), run_id),
+        )
         conn.commit()
 
         # --- geo
@@ -593,7 +605,9 @@ def run_pipeline(conn, reason="manual"):
             )
         ]
         geo_lookup(ips, conn)
-        conn.execute("UPDATE runs SET phase='finalize' WHERE id=?", (run_id,))
+        conn.execute(
+            "UPDATE runs SET phase='finalize', updated_at=? WHERE id=?", (int(time.time() * 1000), run_id)
+        )
         conn.commit()
 
         # --- finalize
@@ -605,14 +619,17 @@ def run_pipeline(conn, reason="manual"):
             "WHERE r.run_id=? GROUP BY 1,2,3,4,5",
             (run_id, run_id),
         )
-        conn.execute("UPDATE runs SET phase='done', finished_at=? WHERE id=?", (int(time.time() * 1000), run_id))
+        conn.execute(
+            "UPDATE runs SET phase='done', finished_at=?, updated_at=? WHERE id=?",
+            (int(time.time() * 1000), int(time.time() * 1000), run_id),
+        )
         conn.commit()
         prune(conn)
         return run_id
     except Exception as exc:
         conn.execute(
-            "UPDATE runs SET phase='error', finished_at=?, note=? WHERE id=?",
-            (int(time.time() * 1000), str(exc)[:200], run_id),
+            "UPDATE runs SET phase='error', finished_at=?, updated_at=?, note=? WHERE id=?",
+            (int(time.time() * 1000), int(time.time() * 1000), str(exc)[:200], run_id),
         )
         conn.commit()
         return run_id
@@ -625,6 +642,47 @@ def prune(conn, keep=14):
         conn.execute("DELETE FROM run_results WHERE run_id=?", (rid,))
         conn.execute("DELETE FROM run_summary WHERE run_id=?", (rid,))
     conn.commit()
+
+
+def stale_after_ms(conn):
+    """一轮多久没推进就算死了：按「一批最长耗时」估，留 3 倍余量再加 2 分钟。"""
+    workers = max(5, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))
+    batch = max(50, int(get_setting(conn, "check_batch", str(DEF_BATCH))))
+    timeout_ms = int(get_setting(conn, "timeout_ms", str(DEF_TIMEOUT_MS)))
+    return int(max(300_000, batch / workers * timeout_ms * 3 + 120_000))
+
+
+def close_run(conn, run_id, note):
+    now = int(time.time() * 1000)
+    conn.execute(
+        "UPDATE runs SET phase='error', finished_at=?, updated_at=?, note=? "
+        "WHERE id=? AND phase NOT IN ('done','error')",
+        (now, now, note, run_id),
+    )
+    conn.commit()
+
+
+def close_orphan_runs(conn, reason="服务重启，上轮中断"):
+    """进程重启后，上一轮停在非终态就再没人收尾，界面会永远显示「进行中」。启动时统一关掉。"""
+    rows = conn.execute("SELECT id FROM runs WHERE phase NOT IN ('done','error')").fetchall()
+    for row in rows:
+        close_run(conn, row["id"], reason)
+    return len(rows)
+
+
+def reap_stale_run(conn):
+    """读状态时顺手判心跳：停了很久的一轮直接收尾，返回是否收尾过。"""
+    row = conn.execute(
+        "SELECT * FROM runs WHERE phase NOT IN ('done','error') ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if not row:
+        return False
+    last = row["updated_at"] or row["started_at"]
+    idle = int(time.time() * 1000) - last
+    if idle > stale_after_ms(conn):
+        close_run(conn, row["id"], "已 %d 分钟没有进展，判定中断" % max(1, idle // 60000))
+        return True
+    return False
 
 
 def start_run_async(conn, reason="manual"):
@@ -649,8 +707,9 @@ def scheduler(conn):
             hour = int(get_setting(conn, "schedule_hour", "2"))
             today = time.strftime("%Y-%m-%d")
             if get_setting(conn, "last_run_day", "") != today and time.localtime().tm_hour >= hour:
-                set_setting(conn, "last_run_day", today)
-                start_run_async(conn, "schedule")
+                # 起得来才记「今天跑过」，否则锁被占着就会白丢一天
+                if start_run_async(conn, "schedule"):
+                    set_setting(conn, "last_run_day", today)
         except Exception:
             pass
         time.sleep(30)
@@ -764,10 +823,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "未登录"}, 401)
 
         if path == "/api/state":
+            reap_stale_run(self.conn)
             active = self.conn.execute(
                 "SELECT * FROM runs WHERE phase NOT IN ('done','error') ORDER BY id DESC LIMIT 1"
             ).fetchone()
             last = self.conn.execute("SELECT * FROM runs WHERE phase='done' ORDER BY id DESC LIMIT 1").fetchone()
+            last_error = self.conn.execute(
+                "SELECT * FROM runs WHERE phase='error' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
             rid = last["id"] if last else 0
             summary = []
             if rid:
@@ -783,6 +846,7 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "active": dict(active) if active else None,
                     "last": dict(last) if last else None,
+                    "lastError": dict(last_error) if last_error else None,
                     "runId": rid,
                     "proxyTotal": last["total"] if last else 0,
                     "scheduleHour": int(get_setting(self.conn, "schedule_hour", "2")),
@@ -1018,6 +1082,11 @@ def main():
             (DEFAULT_SOURCE, int(time.time() * 1000)),
         )
         conn.commit()
+
+    # 只有真正起服务时才收尾孤儿运行：--reset-password / --init-only 不碰运行状态
+    orphans = close_orphan_runs(conn)
+    if orphans:
+        print("已收尾 %d 个上轮中断的运行（不处理的话界面会一直显示「进行中」）" % orphans, flush=True)
 
     threading.Thread(target=scheduler, args=(conn,), daemon=True).start()
 

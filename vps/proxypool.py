@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.0.4"
+VERSION = "2.0.5"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -562,6 +562,7 @@ def run_pipeline(conn, reason="manual"):
         alive = checked = 0
         batch_size = max(50, int(get_setting(conn, "check_batch", str(DEF_BATCH))))
         workers = max(5, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))
+        pending_geo, last_geo_at = [], 0.0
         for i in range(0, len(rows), batch_size):
             batch = [dict(r) for r in rows[i : i + batch_size]]
             results = check_proxies_batch(batch, timeout, workers=workers)
@@ -591,6 +592,21 @@ def run_pipeline(conn, reason="manual"):
                 "UPDATE runs SET checked=?, alive=?, updated_at=? WHERE id=?", (checked, alive, now, run_id)
             )
             conn.commit()
+
+            # 边测边解析归属地：累积本批存活 IP，最多每 3 秒查一次（ip-api 免费限 45 次/分钟，
+            # 批次跑得快时不能每批都发请求），命中 ip_geo 缓存的不会发网络请求。
+            # 不这么做的话仪表盘要等整轮跑完（geo 阶段）才有地区，中途只能看到一片空白。
+            if ok_ids:
+                pending_geo.extend((results.get(pid) or {}).get("exit_ip") for pid in ok_ids)
+            if pending_geo and time.time() - last_geo_at >= 3.0:
+                batch_ips = [ip for ip in dict.fromkeys(pending_geo) if ip][:100]  # ip-api batch 上限 100
+                pending_geo = []
+                last_geo_at = time.time()
+                if batch_ips:
+                    try:
+                        geo_lookup(batch_ips, conn)
+                    except Exception as exc:
+                        sys.stderr.write("[geo] 增量解析 %d 个 IP 失败：%s\n" % (len(batch_ips), exc))
         conn.execute(
             "UPDATE runs SET checked=?, alive=?, phase='geo', updated_at=? WHERE id=?",
             (checked, alive, int(time.time() * 1000), run_id),
@@ -789,6 +805,12 @@ class Handler(BaseHTTPRequestHandler):
             cc = None if path == "/all.txt" else path[1:3].upper()
             run = self.conn.execute("SELECT MAX(id) AS rid FROM runs WHERE phase='done'").fetchone()
             rid = run["rid"] if run else None
+            if not rid:
+                # 还没跑完过任何一轮（首次部署）才退回进行中的轮次，避免订阅端拿到空列表
+                row = self.conn.execute(
+                    "SELECT MAX(id) AS rid FROM runs WHERE phase NOT IN ('done','error')"
+                ).fetchone()
+                rid = row["rid"] if row else None
             lines = []
             if rid:
                 sql = (
@@ -831,24 +853,40 @@ class Handler(BaseHTTPRequestHandler):
             last_error = self.conn.execute(
                 "SELECT * FROM runs WHERE phase='error' ORDER BY id DESC LIMIT 1"
             ).fetchone()
-            rid = last["id"] if last else 0
+            rid = active["id"] if active else (last["id"] if last else 0)
             summary = []
             if rid:
-                summary = [
-                    dict(r)
-                    for r in self.conn.execute(
-                        "SELECT country_code, country, proto, alive, cnt FROM run_summary WHERE run_id=? "
-                        "ORDER BY alive DESC, cnt DESC",
-                        (rid,),
-                    )
-                ]
+                if active:
+                    # 检测进行中：run_summary 要等 finalize 才写，这里直接对已测结果实时聚合，
+                    # 让仪表盘边测边出地区卡片。只走 idx_results_alive 的 run_id 前缀，代价很小。
+                    summary = [
+                        dict(r)
+                        for r in self.conn.execute(
+                            "SELECT COALESCE(g.country_code,'UNKNOWN') AS country_code, "
+                            "COALESCE(g.country,'未知') AS country, p.proto AS proto, "
+                            "r.alive AS alive, COUNT(*) AS cnt "
+                            "FROM run_results r JOIN proxies p ON p.id=r.proxy_id "
+                            "LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
+                            "WHERE r.run_id=? GROUP BY 1,2,3,4 ORDER BY alive DESC, cnt DESC",
+                            (rid,),
+                        )
+                    ]
+                else:
+                    summary = [
+                        dict(r)
+                        for r in self.conn.execute(
+                            "SELECT country_code, country, proto, alive, cnt FROM run_summary WHERE run_id=? "
+                            "ORDER BY alive DESC, cnt DESC",
+                            (rid,),
+                        )
+                    ]
             return self._json(
                 {
                     "active": dict(active) if active else None,
                     "last": dict(last) if last else None,
                     "lastError": dict(last_error) if last_error else None,
                     "runId": rid,
-                    "proxyTotal": last["total"] if last else 0,
+                    "proxyTotal": (active or last)["total"] if (active or last) else 0,
                     "scheduleHour": int(get_setting(self.conn, "schedule_hour", "2")),
                     "timeoutMs": int(get_setting(self.conn, "timeout_ms", str(DEF_TIMEOUT_MS))),
                     "checkWorkers": int(get_setting(self.conn, "check_workers", str(DEF_WORKERS))),
@@ -861,8 +899,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/proxies":
             rid = int(qs.get("run", ["0"])[0] or 0)
             if not rid:
-                row = self.conn.execute("SELECT MAX(id) AS rid FROM runs WHERE phase='done'").fetchone()
-                rid = row["rid"] or 0
+                # 没指定轮次时优先看「正在跑的这一轮」，这样检测途中代理页也能实时出结果
+                row = self.conn.execute(
+                    "SELECT id FROM runs WHERE phase NOT IN ('done','error') ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if row:
+                    rid = row["id"]
+                else:
+                    row = self.conn.execute("SELECT MAX(id) AS rid FROM runs WHERE phase='done'").fetchone()
+                    rid = (row["rid"] if row else 0) or 0
             page = max(1, int(qs.get("page", ["1"])[0]))
             size = min(200, max(10, int(qs.get("size", ["50"])[0])))
             country = qs.get("country", [""])[0]

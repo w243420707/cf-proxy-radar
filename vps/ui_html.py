@@ -255,7 +255,7 @@ APP_BODY = r"""
 """
 
 APP_JS = r"""
-var S={runId:0,page:1,size:50,country:'',total:0,summary:[],view:'dashboard'};
+var S={runId:0,page:1,size:50,country:'',total:0,summary:[],view:'dashboard',active:null};
 function el(id){return document.getElementById(id);}
 function api(p,o){
   return fetch(p,Object.assign({credentials:'include'},o||{})).then(function(r){
@@ -306,6 +306,8 @@ function loadState(){
     el('timeoutMs').value=d.timeoutMs;el('scheduleHour').value=d.scheduleHour;
     el('checkWorkers').value=d.checkWorkers||80;
     var a=d.active;
+    var wasActive=!!S.active;
+    S.active=a||null;
     if(a){
       el('phaseText').textContent=a.phase;el('phasePill').classList.add('run');
       var pct=a.total?Math.min(100,Math.round(a.checked/a.total*100)):0;
@@ -328,6 +330,8 @@ function loadState(){
     el('kRate').textContent=total?Math.round(alive/total*100)+'%':'—';
     el('kLast').textContent=d.last?fmt(d.last.finished_at):'—';
     renderCountries();renderCountryOptions();
+    // 刚好在这一轮结束时还停在代理页：补拉一次，别让列表停在中途
+    if(wasActive&&!a&&S.view==='proxies')loadProxies();
   });
 }
 
@@ -346,8 +350,11 @@ function aggCountries(){
 function renderCountries(){
   var box=el('countries');box.innerHTML='';
   var list=aggCountries();
-  el('ccCount').textContent=list.length?list.length+' 个地区':'';
-  if(!list.length){box.innerHTML='<div class="empty">本轮还没有可用代理，等检测跑完再看。</div>';return;}
+  el('ccCount').textContent=list.length?(list.length+' 个地区'+(S.active?' · 检测中实时更新':'')):'';
+  if(!list.length){
+    box.innerHTML='<div class="empty">'+(S.active?'检测进行中，还没发现存活代理…':'本轮没有可用代理。')+'</div>';
+    return;
+  }
   list.forEach(function(c){
     var d=document.createElement('div');d.className='cc';
     var parts=Object.keys(c.protos).map(function(p){return p+' '+c.protos[p];}).join(' · ');
@@ -491,7 +498,11 @@ try{var saved=localStorage.getItem('ppr-theme');if(saved)document.documentElemen
 
 window.addEventListener('hashchange',renderRoute);
 renderRoute();
-setInterval(function(){if(S.view==='dashboard')loadState();},20000);
+setInterval(function(){
+  if(S.view==='dashboard')loadState();
+  // 检测中停在代理页：第一页静默跟随刷新，边测边能看到新结果（翻页查看时不打扰）
+  else if(S.view==='proxies'&&S.active&&S.page===1)loadState().then(loadProxies);
+},20000);
 """
 
 APP_HTML = (

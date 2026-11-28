@@ -266,7 +266,7 @@ menu() {
   while true; do
     load_conf
     say ""
-    say "${C_ACC}Proxy Pool Radar${C_RESET} ${C_DIM}v2.0.0${C_RESET}"
+    say "${C_ACC}Proxy Pool Radar${C_RESET} ${C_DIM}v2.0.1${C_RESET}"
     hr
     say "  1) 安装"
     say "  2) 更新"

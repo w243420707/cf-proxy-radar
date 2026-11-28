@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Proxy Pool Radar · VPS 版
 
-单文件服务：SQLite 存储 + 内置 WebUI + 每日定时检测 + 四协议串行探测。
+单文件服务：SQLite 存储 + 内置 WebUI + 每日定时检测 + 四协议并发探测。
 仅依赖 Python 3.9+ 标准库，不需要 pip 安装任何东西。
 
 用法：
@@ -27,12 +27,17 @@ import sys
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
+# 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
+DEF_TIMEOUT_MS = 1500
+DEF_WORKERS = 80
+DEF_BATCH = 400
 IP_RE = re.compile(r"^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$")
 
 # 探测目标：必须是稳定、非 Cloudflare、支持明文 HTTP 的站点
@@ -41,6 +46,10 @@ TARGETS = [
     ("checkip.amazonaws.com", 80, "/"),
     ("ip-api.com", 80, "/line/?fields=query"),
 ]
+# 批量扫描只打前两个：ip-api 免费线路经常 3 秒以上，留着它等于给每条死代理加钱
+FAST_TARGETS = TARGETS[:2]
+# 这些错误说明代理这一端就废了，换目标重试纯属浪费超时
+DEAD_ERRORS = ("refused", "rejected", "auth", "not socks", "cannot connect", "unreachable", "no route", "name or service")
 
 DEFAULT_SOURCE = "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/all/data.txt"
 
@@ -120,6 +129,10 @@ def init_db(conn):
         CREATE TABLE IF NOT EXISTS login_attempts (bucket INTEGER PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0);
         """
     )
+    # 轻量迁移：老库补字段
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(proxies)")}
+    if "fail_streak" not in cols:
+        conn.execute("ALTER TABLE proxies ADD COLUMN fail_streak INTEGER NOT NULL DEFAULT 0")
     conn.commit()
 
 
@@ -225,7 +238,7 @@ def _extract_ip(body):
 def _socks5_handshake(sock, proxy, target, deadline):
     methods = b"\x05\x02\x00\x02" if proxy["username"] else b"\x05\x01\x00"
     sock.sendall(methods)
-    head = _recv_until(sock, b"", deadline) if False else sock.recv(2)
+    head = sock.recv(2)
     if len(head) < 2 or head[0] != 5:
         raise RuntimeError("not socks5")
     if head[1] == 0xFF:
@@ -292,9 +305,14 @@ def _attempt(proxy, target, timeout):
             )
         sock.sendall(req.encode())
         raw = _recv_all(sock, deadline)
+        if not raw:
+            # 连上了但一直不回包，_recv_all 会静默返回空，这里要单独报成超时
+            raise RuntimeError("timeout:read")
         status, body = _parse_http(raw)
         if status is None:
             raise RuntimeError("bad http response")
+        if not 200 <= status < 300:
+            raise RuntimeError("target http %d" % status)
         ip = _extract_ip(body)
         if not ip:
             raise RuntimeError("no ip in body")
@@ -306,10 +324,11 @@ def _attempt(proxy, target, timeout):
             pass
 
 
-def check_proxy(proxy, timeout=3.0):
+def check_proxy(proxy, timeout=2.0, targets=None):
+    """探测单个代理，任一目标命中即算活。"""
     started = time.time()
-    last = None
-    for target in TARGETS:
+    last = "timeout"
+    for target in targets or TARGETS:
         attempt_start = time.time()
         try:
             ip = _attempt(proxy, target, timeout)
@@ -321,12 +340,44 @@ def check_proxy(proxy, timeout=3.0):
             }
         except Exception as exc:
             last = str(exc) or exc.__class__.__name__
+            # 代理这一端就废了，换目标也没有意义
+            if any(k in last.lower() for k in DEAD_ERRORS):
+                break
     return {
         "alive": False,
         "latency_ms": int((time.time() - started) * 1000),
         "exit_ip": None,
         "error": last,
     }
+
+
+def check_proxies_batch(proxies, timeout, workers=80):
+    """并发探测一批代理，返回 {proxy_id: result}。"""
+    results = {}
+    if not proxies:
+        return results
+    workers = max(1, min(workers, len(proxies)))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = {ex.submit(check_proxy, p, timeout, FAST_TARGETS): p["id"] for p in proxies}
+        for fut in as_completed(futures):
+            pid = futures[fut]
+            try:
+                results[pid] = fut.result()
+            except Exception as exc:
+                results[pid] = {"alive": False, "latency_ms": 0, "exit_ip": None, "error": str(exc)}
+    return results
+
+
+def should_check(row, run_id):
+    """连续失败的代理按失败次数拉长复测间隔，并用 id 打散，避免同一轮扎堆重测。
+
+    免费列表里绝大多数是长期死号，每天全量重测纯属浪费带宽：
+    fail_streak=3 时约每 3 轮测一次，>=7 时约每 7 轮测一次，仍能发现复活的代理。
+    """
+    streak = row["fail_streak"] or 0
+    if streak < 3:
+        return True
+    return (run_id + row["id"]) % min(streak, 7) == 0
 
 
 SCHEMES = {"http": "http", "https": "https", "socks4": "socks4", "socks4a": "socks4", "socks5": "socks5", "socks": "socks5"}
@@ -426,9 +477,12 @@ def geo_lookup(ips, conn):
                         "country": row.get("country") or "未知",
                         "isp": row.get("isp") or "",
                     }
-        except Exception:
-            pass
-        time.sleep(4.2)
+        except Exception as exc:
+            # 归属地失败不影响可用性，但要在日志里留痕，否则界面全是「未知」查不出原因
+            sys.stderr.write("[geo] %d 个 IP 查询失败：%s\n" % (len(batch), exc))
+        if i + 100 < len(pending):
+            # ip-api 免费额度 45 次/分钟，批间留 4.2 秒；最后一批不用等
+            time.sleep(4.2)
 
     now = int(time.time() * 1000)
     for ip, g in out.items():
@@ -449,59 +503,85 @@ def run_pipeline(conn, reason="manual"):
     )
     conn.commit()
     run_id = cur.lastrowid
-    timeout = float(get_setting(conn, "timeout_ms", "3000")) / 1000.0
+    timeout = float(get_setting(conn, "timeout_ms", str(DEF_TIMEOUT_MS))) / 1000.0
 
     try:
-        # --- ingest
+        # --- ingest（源并发拉取 + 入库前先去重）
         sources = [r["url"] for r in conn.execute("SELECT url FROM sources WHERE enabled = 1")]
-        seen = 0
-        for url in sources:
+
+        def fetch(url):
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "proxypool/2.0"})
                 with urllib.request.urlopen(req, timeout=30) as resp:
-                    text = resp.read().decode("utf-8", "replace")
+                    return resp.read().decode("utf-8", "replace")
             except Exception:
-                continue
-            rows = []
-            now = int(time.time() * 1000)
+                return ""
+
+        texts = []
+        if sources:
+            with ThreadPoolExecutor(max_workers=min(8, len(sources))) as ex:
+                texts = list(ex.map(fetch, sources))
+
+        now = int(time.time() * 1000)
+        unique = {}
+        for text in texts:
             for line in text.splitlines():
                 item = parse_line(line)
-                if not item:
-                    continue
-                rows.append((item["proto"], item["host"], item["port"], item["username"], item["password"], now, now))
-            if rows:
-                conn.executemany(
-                    "INSERT INTO proxies (proto, host, port, username, password, first_seen, last_seen) "
-                    "VALUES (?,?,?,?,?,?,?) ON CONFLICT(proto, host, port, username) "
-                    "DO UPDATE SET last_seen=excluded.last_seen, password=excluded.password",
-                    rows,
-                )
-                conn.commit()
-                seen += len(rows)
+                if item:
+                    unique[(item["proto"], item["host"], item["port"], item["username"])] = item
+        if unique:
+            conn.executemany(
+                "INSERT INTO proxies (proto, host, port, username, password, first_seen, last_seen) "
+                "VALUES (?,?,?,?,?,?,?) ON CONFLICT(proto, host, port, username) "
+                "DO UPDATE SET last_seen=excluded.last_seen, password=excluded.password",
+                [
+                    (k[0], k[1], k[2], k[3], v["password"], now, now)
+                    for k, v in unique.items()
+                ],
+            )
+            conn.commit()
 
-        total = conn.execute("SELECT COUNT(*) c FROM proxies WHERE last_seen >= ?", (started,)).fetchone()["c"]
-        conn.execute("UPDATE runs SET phase='check', total=? WHERE id=?", (total, run_id))
-        conn.commit()
-
-        # --- check（串行）
-        alive = checked = 0
-        rows = conn.execute(
-            "SELECT id, proto, host, port, username, password FROM proxies WHERE last_seen >= ? ORDER BY id",
+        all_rows = conn.execute(
+            "SELECT id, proto, host, port, username, password, fail_streak FROM proxies WHERE last_seen >= ? ORDER BY id",
             (started,),
         ).fetchall()
-        for row in rows:
-            res = check_proxy(dict(row), timeout)
-            conn.execute(
+        rows = [r for r in all_rows if should_check(r, run_id)]
+        conn.execute(
+            "UPDATE runs SET phase='check', total=? WHERE id=?", (len(rows), run_id)
+        )
+        conn.commit()
+
+        # --- check（分批并发）
+        alive = checked = 0
+        batch_size = max(50, int(get_setting(conn, "check_batch", str(DEF_BATCH))))
+        workers = max(5, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))
+        for i in range(0, len(rows), batch_size):
+            batch = [dict(r) for r in rows[i : i + batch_size]]
+            results = check_proxies_batch(batch, timeout, workers=workers)
+
+            now = int(time.time() * 1000)
+            out = []
+            ok_ids, bad_ids = [], []
+            for p in batch:
+                res = results.get(p["id"]) or {"alive": False, "latency_ms": 0, "exit_ip": None, "error": "timeout"}
+                out.append((run_id, p["id"], 1 if res["alive"] else 0, res["latency_ms"], res["exit_ip"], res["error"], now))
+                (ok_ids if res["alive"] else bad_ids).append(p["id"])
+            conn.executemany(
                 "INSERT OR REPLACE INTO run_results (run_id, proxy_id, alive, latency_ms, exit_ip, error, checked_at) "
                 "VALUES (?,?,?,?,?,?,?)",
-                (run_id, row["id"], 1 if res["alive"] else 0, res["latency_ms"], res["exit_ip"], res["error"], int(time.time() * 1000)),
+                out,
             )
-            checked += 1
-            if res["alive"]:
-                alive += 1
-            if checked % 20 == 0:
-                conn.execute("UPDATE runs SET checked=?, alive=? WHERE id=?", (checked, alive, run_id))
-                conn.commit()
+            for ids, expr in ((ok_ids, "0"), (bad_ids, "fail_streak+1")):
+                for j in range(0, len(ids), 500):
+                    part = ids[j : j + 500]
+                    conn.execute(
+                        "UPDATE proxies SET fail_streak=%s WHERE id IN (%s)" % (expr, ",".join("?" * len(part))),
+                        part,
+                    )
+            checked += len(batch)
+            alive += len(ok_ids)
+            conn.execute("UPDATE runs SET checked=?, alive=? WHERE id=?", (checked, alive, run_id))
+            conn.commit()
         conn.execute("UPDATE runs SET checked=?, alive=?, phase='geo' WHERE id=?", (checked, alive, run_id))
         conn.commit()
 
@@ -522,7 +602,7 @@ def run_pipeline(conn, reason="manual"):
             "INSERT INTO run_summary (run_id, country_code, country, proto, alive, cnt) "
             "SELECT ?, COALESCE(g.country_code,'UNKNOWN'), COALESCE(g.country,'未知'), p.proto, r.alive, COUNT(*) "
             "FROM run_results r JOIN proxies p ON p.id=r.proxy_id LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
-            "WHERE r.run_id=? GROUP BY 1,2,3,4",
+            "WHERE r.run_id=? GROUP BY 1,2,3,4,5",
             (run_id, run_id),
         )
         conn.execute("UPDATE runs SET phase='done', finished_at=? WHERE id=?", (int(time.time() * 1000), run_id))
@@ -548,11 +628,16 @@ def prune(conn, keep=14):
 
 
 def start_run_async(conn, reason="manual"):
-    if RUN_LOCK.locked():
+    # 先抢锁再起线程：否则连点两下会排队跑两轮
+    if not RUN_LOCK.acquire(blocking=False):
         return False
+
     def worker():
-        with RUN_LOCK:
+        try:
             run_pipeline(conn, reason)
+        finally:
+            RUN_LOCK.release()
+
     RUNNING["thread"] = threading.Thread(target=worker, daemon=True)
     RUNNING["thread"].start()
     return True
@@ -697,7 +782,9 @@ class Handler(BaseHTTPRequestHandler):
                     "runId": rid,
                     "proxyTotal": last["total"] if last else 0,
                     "scheduleHour": int(get_setting(self.conn, "schedule_hour", "2")),
-                    "timeoutMs": int(get_setting(self.conn, "timeout_ms", "3000")),
+                    "timeoutMs": int(get_setting(self.conn, "timeout_ms", str(DEF_TIMEOUT_MS))),
+                    "checkWorkers": int(get_setting(self.conn, "check_workers", str(DEF_WORKERS))),
+                    "checkBatch": int(get_setting(self.conn, "check_batch", str(DEF_BATCH))),
                     "summary": summary,
                     "now": int(time.time() * 1000),
                 }
@@ -813,9 +900,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             body = self._body()
             if "timeoutMs" in body:
-                set_setting(self.conn, "timeout_ms", str(min(10000, max(1000, int(body["timeoutMs"])))))
+                set_setting(self.conn, "timeout_ms", str(min(10000, max(500, int(body["timeoutMs"])))))
             if "scheduleHour" in body:
                 set_setting(self.conn, "schedule_hour", str(min(23, max(0, int(body["scheduleHour"])))))
+            if "checkWorkers" in body:
+                set_setting(self.conn, "check_workers", str(min(200, max(5, int(body["checkWorkers"])))))
+            if "checkBatch" in body:
+                set_setting(self.conn, "check_batch", str(min(1000, max(50, int(body["checkBatch"])))))
             return self._json({"ok": True})
 
         if path == "/api/password":

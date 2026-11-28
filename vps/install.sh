@@ -99,6 +99,25 @@ EOF
   systemctl enable "$APP_NAME" >/dev/null 2>&1
 }
 
+setup_logrotate() {
+  # copytruncate 不能省：systemd 用 append 重定向一直持有日志 fd，
+  # 不截断文件而换 inode 的话，服务会继续往旧 inode 写，新日志全丢。
+  cat > /etc/logrotate.d/proxypool <<EOF
+${APP_DIR}/service.log {
+  daily
+  rotate 7
+  maxsize 50M
+  compress
+  missingok
+  notifempty
+  copytruncate
+  su root root
+}
+EOF
+  chmod 644 /etc/logrotate.d/proxypool
+  ok "已配置日志轮转（/etc/logrotate.d/proxypool）"
+}
+
 public_ip() {
   curl -s --max-time 4 https://api.ipify.org 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}'
 }
@@ -131,6 +150,7 @@ do_install() {
   fi
 
   make_service
+  setup_logrotate
   systemctl restart "$APP_NAME"
   sleep 2
 
@@ -193,6 +213,7 @@ do_update() {
   local before
   before="$(deployed_version)"
   copy_files
+  setup_logrotate
   systemctl restart "$APP_NAME"
   sleep 2
   if systemctl is-active --quiet "$APP_NAME"; then
@@ -226,7 +247,7 @@ do_clean() {
   need_root; need_python; load_conf
   say "${C_ACC}清理缓存${C_RESET}"
   hr
-  say "将清理：归属地缓存、14 轮以前的历史结果、SQLite 空闲页。"
+  say "将清理：过期代理与归属地缓存（30 天）、历史轮次（保留最近 10 条）、登录失败记录（24 小时）、SQLite 空闲页（每周一次）。"
   read -r -p "确认执行？[y/N]: " go
   if [ "${go:-N}" != "y" ] && [ "${go:-N}" != "Y" ]; then
     warn "已取消"; return 0
@@ -234,29 +255,17 @@ do_clean() {
 
   systemctl stop "$APP_NAME" 2>/dev/null
   python3 - "$APP_DIR" <<'PY'
-import os, sqlite3, sys
+import os, sys
 app = sys.argv[1]
 db = os.path.join(app, "data.db")
 if not os.path.exists(db):
     print("数据库不存在，跳过"); raise SystemExit
-conn = sqlite3.connect(db)
-conn.row_factory = sqlite3.Row
-cur = conn.cursor()
-
-cur.execute("DELETE FROM ip_geo")
-geo = cur.rowcount
-
-rows = cur.execute("SELECT id FROM runs WHERE phase='done' ORDER BY id DESC LIMIT 100 OFFSET 14").fetchall()
-ids = [r["id"] for r in rows]
-for rid in ids:
-    cur.execute("DELETE FROM run_results WHERE run_id=?", (rid,))
-    cur.execute("DELETE FROM run_summary WHERE run_id=?", (rid,))
-cur.execute("DELETE FROM login_attempts")
-conn.commit()
-cur.execute("VACUUM")
-conn.commit()
+sys.path.insert(0, app)
+import proxypool
+conn = proxypool.db_connect(db)
+proxypool.cleanup_all(conn)
 conn.close()
-print("已清理归属地缓存 %d 条，历史轮次 %d 个" % (geo, len(ids)))
+print("清理完成")
 PY
 
   systemctl start "$APP_NAME"
@@ -291,7 +300,7 @@ menu() {
   while true; do
     load_conf
     say ""
-    say "${C_ACC}Proxy Pool Radar${C_RESET} ${C_DIM}v2.0.8${C_RESET}"
+    say "${C_ACC}Proxy Pool Radar${C_RESET} ${C_DIM}v2.0.9${C_RESET}"
     hr
     say "  1) 安装"
     say "  2) 更新"

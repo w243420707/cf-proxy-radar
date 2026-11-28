@@ -241,7 +241,7 @@ APP_BODY = r"""
       <div class="panel hide" id="tab-params">
         <div class="row"><span class="lab">单条超时 (ms)</span><input id="timeoutMs" type="number" min="500" max="10000" step="500" style="width:110px"><button id="saveTimeout">保存</button></div>
         <div class="row"><span class="lab">并发数</span><input id="checkWorkers" type="number" min="5" max="200" step="5" style="width:110px"><button id="saveWorkers">保存</button><span class="muted" style="font-size:12px">同时探测的代理数，越大越快但更耗资源</span></div>
-        <div class="row"><span class="lab">每日启动 (时)</span><input id="scheduleHour" type="number" min="0" max="23" style="width:110px"><button id="saveHour">保存</button><span class="muted" style="font-size:12px">服务器本地时间</span></div>
+        <div class="row"><span class="lab">运行间隔（分钟）</span><input id="runIntervalMin" type="number" min="1" step="1" style="width:110px"><button id="saveInterval">保存</button><span class="muted" style="font-size:12px">从上轮跑完开始计时，最小 1 分钟</span></div>
         <div class="row" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border)">
           <input id="oldPw" type="password" placeholder="原密码" style="width:140px">
           <input id="newPw" type="password" placeholder="新密码（≥8 位）" style="width:170px">
@@ -362,7 +362,7 @@ function loadState(){
   return api('/api/state').then(function(d){
     if(!d)return;
     S.runId=d.runId||0;S.summary=d.summary||[];
-    el('timeoutMs').value=d.timeoutMs;el('scheduleHour').value=d.scheduleHour;
+    el('timeoutMs').value=d.timeoutMs;el('runIntervalMin').value=d.runIntervalMin;
     el('checkWorkers').value=d.checkWorkers||80;
     var a=d.active;
     var wasActive=!!S.active;
@@ -564,8 +564,8 @@ el('saveWorkers').onclick=function(){
   api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({checkWorkers:Number(el('checkWorkers').value)})})
     .then(function(){toast('已保存');});
 };
-el('saveHour').onclick=function(){
-  api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({scheduleHour:Number(el('scheduleHour').value)})})
+el('saveInterval').onclick=function(){
+  api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({runIntervalMin:Number(el('runIntervalMin').value)})})
     .then(function(){toast('已保存');});
 };
 el('savePw').onclick=function(){

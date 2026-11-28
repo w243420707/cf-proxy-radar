@@ -94,5 +94,6 @@ CREATE INDEX IF NOT EXISTS idx_summary_run ON run_summary(run_id);
 
 CREATE TABLE IF NOT EXISTS login_attempts (
   bucket INTEGER PRIMARY KEY,
+  minute INTEGER NOT NULL DEFAULT 0,
   fails INTEGER NOT NULL DEFAULT 0
 );

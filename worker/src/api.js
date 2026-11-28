@@ -81,7 +81,7 @@ export async function handleApi(request, env, url) {
       runId,
       live: !!active,
       proxyTotal: last ? last.total : 0,
-      scheduleHour: Number(await getSetting(env, 'schedule_hour', '18')),
+      runIntervalMin: Math.max(1, Math.floor(Number(await getSetting(env, 'run_interval_min', '1440')))) || 1440,
       timeoutMs: Number(await getSetting(env, 'timeout_ms', '3000')),
       summary,
       now: Date.now(),
@@ -132,7 +132,7 @@ export async function handleApi(request, env, url) {
   if (path === '/api/runs') {
     const rows = await q(
       env,
-      'SELECT id, started_at, finished_at, phase, total, checked, alive, note FROM runs ORDER BY id DESC LIMIT 30'
+      'SELECT id, started_at, finished_at, phase, total, checked, alive, note FROM runs ORDER BY id DESC LIMIT 10'
     );
     return json({ rows });
   }
@@ -164,8 +164,9 @@ export async function handleApi(request, env, url) {
   if (path === '/api/settings' && method === 'POST') {
     const body = await request.json().catch(() => ({}));
     if (body.timeoutMs) await setSetting(env, 'timeout_ms', String(Math.min(10000, Math.max(1000, Number(body.timeoutMs)))));
-    if (body.scheduleHour !== undefined) {
-      await setSetting(env, 'schedule_hour', String(Math.min(23, Math.max(0, Number(body.scheduleHour)))));
+    if (body.runIntervalMin !== undefined) {
+      const raw = Number(body.runIntervalMin);
+      await setSetting(env, 'run_interval_min', String(Math.max(1, Math.floor(Number.isFinite(raw) ? raw : 1440))));
     }
     return json({ ok: true });
   }

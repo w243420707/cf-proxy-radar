@@ -11,13 +11,13 @@ const INGEST_LINES = 450;      // 纯文本源每 tick 处理行数
 const INGEST_ROWS = 400;       // CSV/JSON 源每 tick 入库条数
 const RUN_MAX_AGE_MS = 20 * 3600 * 1000;
 const MAX_SOURCE_BYTES = 1_500_000;
-const KEEP_RUNS = 14;
+const KEEP_RUNS = 10;                        // 运行历史保留最近 10 条（含 error）
+const KEEP_DATA_MS = 30 * 24 * 3600 * 1000;  // proxies / ip_geo 保留 30 天
+const KEEP_LOGIN_MS = 24 * 3600 * 1000;      // login_attempts 保留 24 小时
+const PRUNE_IDS = 50;                        // 单批 DELETE IN 上限（绑定参数 ≤100）
+const PRUNE_ROUNDS = 2;                      // 每 tick 每类最多清理批数，剩余留下一 tick
 
 const SCHEME_MAP = { http: 'http', https: 'https', socks4: 'socks4', socks5: 'socks5', socks: 'socks5' };
-
-function todayUTC() {
-  return new Date().toISOString().slice(0, 10);
-}
 
 function isPrivateHost(host) {
   if (!host) return true;
@@ -221,7 +221,6 @@ export async function startRun(env, reason = 'schedule') {
       [runId, src.id, body, lineCount]
     );
   }
-  await setSetting(env, 'last_run_day', todayUTC());
   await setSetting(env, 'force_due', '0');
   return runId;
 }
@@ -375,22 +374,70 @@ async function finalize(env, run) {
       'WHERE r.run_id = ? GROUP BY COALESCE(g.country_code,\'UNKNOWN\'), p.proto, r.alive',
     [run.id, run.id]
   );
-  await exec(env, "UPDATE runs SET phase = 'done', finished_at = ? WHERE id = ?", [Date.now(), run.id]);
+  const now = Date.now();
+  await exec(env, "UPDATE runs SET phase = 'done', finished_at = ? WHERE id = ?", [now, run.id]);
+  await setSetting(env, 'last_finish_ts', String(now));
+  await prune(env);
+}
 
-  const old = await q(
-    env,
-    "SELECT id FROM runs WHERE phase = 'done' ORDER BY id DESC LIMIT ? OFFSET ?",
-    [100, KEEP_RUNS]
-  );
-  if (old.length) {
-    const ids = old.map((r) => r.id);
-    const marks = ids.map(() => '?').join(',');
-    await batch(env, [
-      { sql: 'DELETE FROM run_results WHERE run_id IN (' + marks + ')', params: ids },
-      { sql: 'DELETE FROM run_summary WHERE run_id IN (' + marks + ')', params: ids },
-      { sql: 'DELETE FROM run_raw WHERE run_id IN (' + marks + ')', params: ids },
-    ]);
+// 清理过期数据：分批循环直到清空，每 tick 限量，剩余留到下一 tick。
+// 只在终态与空闲分支调用，避免占用 checkTick 的 D1 子请求预算。
+async function prune(env) {
+  // 清理失败不该把已经跑完的一轮改成 error，下次 tick 再试。
+  try {
+    const cutoff = Date.now() - KEEP_DATA_MS;
+    const loginCutoff = Math.floor((Date.now() - KEEP_LOGIN_MS) / 60000);
+
+    // 运行历史：保留最近 KEEP_RUNS 条（含 error），连带清掉明细
+    for (let i = 0; i < PRUNE_ROUNDS; i++) {
+      const old = await q(env, 'SELECT id FROM runs ORDER BY id DESC LIMIT ? OFFSET ?', [PRUNE_IDS, KEEP_RUNS]);
+      if (!old.length) break;
+      const ids = old.map((r) => r.id);
+      const marks = ids.map(() => '?').join(',');
+      await batch(env, [
+        { sql: 'DELETE FROM run_results WHERE run_id IN (' + marks + ')', params: ids },
+        { sql: 'DELETE FROM run_summary WHERE run_id IN (' + marks + ')', params: ids },
+        { sql: 'DELETE FROM run_raw WHERE run_id IN (' + marks + ')', params: ids },
+        { sql: 'DELETE FROM runs WHERE id IN (' + marks + ')', params: ids },
+      ]);
+    }
+
+    // 代理池：last_seen 超过 30 天
+    for (let i = 0; i < PRUNE_ROUNDS; i++) {
+      const old = await q(env, 'SELECT id FROM proxies WHERE last_seen < ? ORDER BY id LIMIT ?', [cutoff, PRUNE_IDS]);
+      if (!old.length) break;
+      const ids = old.map((r) => r.id);
+      const marks = ids.map(() => '?').join(',');
+      await exec(env, 'DELETE FROM proxies WHERE id IN (' + marks + ')', ids);
+    }
+
+    // 归属地缓存：updated_at 超过 30 天
+    for (let i = 0; i < PRUNE_ROUNDS; i++) {
+      const old = await q(env, 'SELECT ip FROM ip_geo WHERE updated_at < ? ORDER BY ip LIMIT ?', [cutoff, PRUNE_IDS]);
+      if (!old.length) break;
+      const ips = old.map((r) => r.ip);
+      const marks = ips.map(() => '?').join(',');
+      await exec(env, 'DELETE FROM ip_geo WHERE ip IN (' + marks + ')', ips);
+    }
+
+    // 登录失败记录：minute 超过 24 小时
+    for (let i = 0; i < PRUNE_ROUNDS; i++) {
+      const old = await q(env, 'SELECT bucket FROM login_attempts WHERE minute < ? ORDER BY bucket LIMIT ?', [loginCutoff, PRUNE_IDS]);
+      if (!old.length) break;
+      const ids = old.map((r) => r.bucket);
+      const marks = ids.map(() => '?').join(',');
+      await exec(env, 'DELETE FROM login_attempts WHERE bucket IN (' + marks + ')', ids);
+    }
+  } catch (e) {
+    console.error('prune failed', e && e.message ? e.message : e);
   }
+}
+
+async function idleCleanup(env) {
+  const last = Number(await getSetting(env, 'last_cleanup_at', '0')) || 0;
+  if (Date.now() - last < 3600000) return;
+  await prune(env);
+  await setSetting(env, 'last_cleanup_at', String(Date.now()));
 }
 
 async function acquireLease(env, runId, owner) {
@@ -411,17 +458,22 @@ export async function runOnce(env) {
   const active = await one(env, "SELECT * FROM runs WHERE phase NOT IN ('done','error') ORDER BY id DESC LIMIT 1");
 
   if (active && Date.now() - active.started_at > RUN_MAX_AGE_MS) {
-    await exec(env, "UPDATE runs SET phase = 'error', finished_at = ?, note = '超时终止' WHERE id = ?", [Date.now(), active.id]);
+    const now = Date.now();
+    await exec(env, "UPDATE runs SET phase = 'error', finished_at = ?, note = '超时终止' WHERE id = ?", [now, active.id]);
+    await setSetting(env, 'last_finish_ts', String(now));
+    await prune(env);
     return { action: 'aborted', runId: active.id };
   }
 
   if (!active) {
-    const hour = new Date().getUTCHours();
-    const scheduleHour = Number(await getSetting(env, 'schedule_hour', '18')) || 0;
-    const lastDay = await getSetting(env, 'last_run_day', '');
+    const interval = Math.max(1, Math.floor(Number(await getSetting(env, 'run_interval_min', '1440')))) || 1440;
+    const last = Number(await getSetting(env, 'last_finish_ts', '0')) || 0;
     const force = await getSetting(env, 'force_due', '0');
-    const due = force === '1' || (lastDay !== todayUTC() && hour >= scheduleHour);
-    if (!due) return { action: 'idle' };
+    const due = force === '1' || !last || Date.now() - last >= interval * 60000;
+    if (!due) {
+      await idleCleanup(env);
+      return { action: 'idle' };
+    }
     const runId = await startRun(env, force === '1' ? 'manual' : 'schedule');
     return { action: runId ? 'started' : 'no-sources', runId };
   }
@@ -438,7 +490,10 @@ export async function runOnce(env) {
       await finalize(env, active);
       done = true;
     } else {
-      await exec(env, "UPDATE runs SET phase = 'error' WHERE id = ?", [active.id]);
+      const now = Date.now();
+      await exec(env, "UPDATE runs SET phase = 'error', finished_at = ? WHERE id = ?", [now, active.id]);
+      await setSetting(env, 'last_finish_ts', String(now));
+      await prune(env);
       done = true;
     }
     return { action: 'tick', runId: active.id, phase: active.phase, done };
@@ -448,7 +503,10 @@ export async function runOnce(env) {
     console.error('tick failed', active.phase, msg);
     await exec(env, 'UPDATE runs SET err_count = ?, note = ? WHERE id = ?', [errCount, msg, active.id]);
     if (errCount >= 8) {
-      await exec(env, "UPDATE runs SET phase = 'error', finished_at = ? WHERE id = ?", [Date.now(), active.id]);
+      const now = Date.now();
+      await exec(env, "UPDATE runs SET phase = 'error', finished_at = ? WHERE id = ?", [now, active.id]);
+      await setSetting(env, 'last_finish_ts', String(now));
+      await prune(env);
     }
     return { action: 'error', runId: active.id, phase: active.phase, error: msg };
   } finally {

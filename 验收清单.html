@@ -123,9 +123,10 @@ a:hover{text-decoration:underline}
   <div class="step">
     <div class="n">9</div>
     <div>
-      <h3>每日自动运行</h3>
-      <p>cron 为 <code>* * * * *</code>（每分钟一个 tick，引擎自判是否到点），默认 UTC 18:00 = 北京 02:00 启动新一轮。</p>
-      <div class="exp">第二天早上看「运行历史」，应有一条自动触发的记录（note 为 schedule）。</div>
+      <h3>按间隔自动运行</h3>
+      <p>设置页把「运行间隔（分钟）」改成 <code>2</code> 并保存（默认 1440 分钟、最小 1、无上限；从上轮真正跑完开始计时，中途重启不算跑完，升级后先跑一轮）。cron 仍是 <code>* * * * *</code>（每分钟一个 tick，由代码判断是否到点）。</p>
+      <div class="exp">约 2 分钟后「运行历史」出现一条自动触发的记录（note 为 <code>schedule</code>）；再等几轮，历史只保留最近 10 条。</div>
+      <p>顺手核对磁盘封顶：代理与 IP 归属地缓存只留 30 天、登录失败记录只留 24 小时；<code>/opt/proxypool/service.log</code> 有轮转文件，保留 7 天、单个不超过 50MB。轮转文件要等首次轮转才出现，当场看不到可执行 <code>logrotate -f /etc/logrotate.d/proxypool</code> 触发后再核对。</p>
     </div>
   </div>
 

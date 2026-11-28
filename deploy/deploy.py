@@ -90,6 +90,17 @@ def main():
     except Exception as exc:
         log("schema 跳过（%s）" % str(exc)[:60])
 
+    # 2b. 幂等迁移：老库补 login_attempts.minute（新库已由 schema.sql 建好）
+    try:
+        cols = d1_rows(cf, db_id, "PRAGMA table_info(login_attempts)")
+        if any(c.get("name") == "minute" for c in cols):
+            log("login_attempts.minute exists")
+        else:
+            cf.d1_query(db_id, "ALTER TABLE login_attempts ADD COLUMN minute INTEGER NOT NULL DEFAULT 0")
+            log("login_attempts.minute added")
+    except Exception as exc:
+        log("login_attempts.minute 迁移跳过（%s）" % str(exc)[:60])
+
     # 3. APP_SECRET：优先从 D1 读，D1 不可用时回退到本地缓存文件（额度耗尽也能继续部署）
     secret_file = ROOT / "deploy" / ".app_secret"
     app_secret = ""

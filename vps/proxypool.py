@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.0.8"
+VERSION = "2.0.9"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -64,6 +64,7 @@ def db_connect(path):
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA journal_size_limit=16777216")
     return conn
 
 
@@ -167,6 +168,19 @@ def set_setting(conn, key, value):
         (key, str(value)),
     )
     conn.commit()
+
+
+def parse_run_interval(value):
+    """把设置值折算成运行间隔（分钟）：脏数据兜底 1440，下限 1，无上限。"""
+    try:
+        return max(1, int(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return 1440
+
+
+def run_interval_min(conn):
+    """读侧统一走同一套兜底，防止老库里存了 0 导致每 30 秒狂跑一轮。"""
+    return parse_run_interval(get_setting(conn, "run_interval_min", "1440"))
 
 
 # ---------------------------------------------------------------- 认证
@@ -724,29 +738,82 @@ def run_pipeline(conn, reason="manual"):
         except Exception as exc:
             # 汇总只是给界面看的缓存，写失败不该把整轮检测判死（原始结果都在 run_results）
             sys.stderr.write("[finalize] 汇总写入失败：%s（检测结果不受影响）\n" % exc)
+        done_at = int(time.time() * 1000)
         conn.execute(
             "UPDATE runs SET phase='done', finished_at=?, updated_at=? WHERE id=?",
-            (int(time.time() * 1000), int(time.time() * 1000), run_id),
+            (done_at, done_at, run_id),
         )
-        conn.commit()
-        prune(conn)
+        set_setting(conn, "last_finish_ts", str(done_at))
+        cleanup_all(conn, allow_vacuum=False)
         return run_id
     except Exception as exc:
+        failed_at = int(time.time() * 1000)
         conn.execute(
             "UPDATE runs SET phase='error', finished_at=?, updated_at=?, note=? WHERE id=?",
-            (int(time.time() * 1000), int(time.time() * 1000), str(exc)[:200], run_id),
+            (failed_at, failed_at, str(exc)[:200], run_id),
         )
-        conn.commit()
+        set_setting(conn, "last_finish_ts", str(failed_at))
+        cleanup_all(conn, allow_vacuum=False)
         return run_id
 
 
-def prune(conn, keep=14):
-    rows = conn.execute("SELECT id FROM runs WHERE phase='done' ORDER BY id DESC LIMIT 100 OFFSET ?", (keep,)).fetchall()
-    for row in rows:
-        rid = row["id"]
-        conn.execute("DELETE FROM run_results WHERE run_id=?", (rid,))
-        conn.execute("DELETE FROM run_summary WHERE run_id=?", (rid,))
-    conn.commit()
+def cleanup_all(conn, allow_vacuum=True):
+    """统一清理入口：历史轮次 / 过期代理与归属地 / 登录失败记录 / 每周 VACUUM。
+
+    runs 保留最近 10 条（error 也算历史，照样留），多出来的连行本体带
+    run_results / run_summary 一起删；分批循环而不是 LIMIT 100 OFFSET，
+    老写法在历史超过 100 条后就永远清不干净。
+    allow_vacuum=False 用于活跃 run 的收尾路径——VACUUM 会独占库，
+    正在跑的线程不碰；调度轮询时才按 RUN_LOCK 判断是否做。
+    """
+    try:
+        # 历史轮次：保留最近 10 条，分批删到空
+        while True:
+            ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM runs WHERE id NOT IN "
+                    "(SELECT id FROM runs ORDER BY id DESC LIMIT 10) LIMIT 200"
+                ).fetchall()
+            ]
+            if not ids:
+                break
+            marks = ",".join("?" * len(ids))
+            conn.execute("DELETE FROM run_results WHERE run_id IN (%s)" % marks, ids)
+            conn.execute("DELETE FROM run_summary WHERE run_id IN (%s)" % marks, ids)
+            conn.execute("DELETE FROM runs WHERE id IN (%s)" % marks, ids)
+            conn.commit()
+
+        # 代理 / 归属地：30 天未更新的删掉，分批
+        cutoff_30d = int(time.time() * 1000) - 30 * 24 * 3600 * 1000
+        for sql in (
+            "DELETE FROM proxies WHERE id IN (SELECT id FROM proxies WHERE last_seen < ? LIMIT 200)",
+            "DELETE FROM ip_geo WHERE ip IN (SELECT ip FROM ip_geo WHERE updated_at < ? LIMIT 200)",
+        ):
+            while True:
+                cur = conn.execute(sql, (cutoff_30d,))
+                conn.commit()
+                if cur.rowcount <= 0:
+                    break
+
+        # 登录失败记录：按分钟桶保留 24 小时
+        conn.execute("DELETE FROM login_attempts WHERE bucket < ?", (int(time.time() // 60) - 1440,))
+        conn.commit()
+
+        # VACUUM 每周一次；活跃 run 期间（RUN_LOCK 被占）一律跳过
+        if allow_vacuum and not RUN_LOCK.locked():
+            now_ms = int(time.time() * 1000)
+            last_vac = get_setting(conn, "last_vacuum_at", "")
+            try:
+                due = not last_vac or now_ms - int(last_vac) >= 7 * 24 * 3600 * 1000
+            except (TypeError, ValueError):
+                due = True
+            if due:
+                conn.execute("VACUUM")
+                set_setting(conn, "last_vacuum_at", str(now_ms))
+    except Exception as exc:
+        # 清理是后台维护，失败不该把一轮正常检测判死
+        sys.stderr.write("[cleanup] 清理失败：%s\n" % exc)
 
 
 def stale_after_ms(conn):
@@ -817,6 +884,7 @@ def reap_stale_run(conn):
     idle = int(time.time() * 1000) - last
     if idle > stale_after_ms(conn):
         close_run(conn, row["id"], "已 %d 分钟没有进展，判定中断" % max(1, idle // 60000))
+        set_setting(conn, "last_finish_ts", str(int(time.time() * 1000)))
         return True
     return False
 
@@ -840,12 +908,27 @@ def start_run_async(conn, reason="manual"):
 def scheduler(conn):
     while True:
         try:
-            hour = int(get_setting(conn, "schedule_hour", "2"))
-            today = time.strftime("%Y-%m-%d")
-            if get_setting(conn, "last_run_day", "") != today and time.localtime().tm_hour >= hour:
-                # 起得来才记「今天跑过」，否则锁被占着就会白丢一天
-                if start_run_async(conn, "schedule"):
-                    set_setting(conn, "last_run_day", today)
+            # 长期不跑也要清：last_cleanup_at 把清理节流到每 30 分钟一次
+            now_ms = int(time.time() * 1000)
+            last_clean = get_setting(conn, "last_cleanup_at", "")
+            try:
+                clean_due = not last_clean or now_ms - int(last_clean) >= 30 * 60 * 1000
+            except (TypeError, ValueError):
+                clean_due = True
+            if clean_due:
+                cleanup_all(conn, allow_vacuum=not RUN_LOCK.locked())
+                set_setting(conn, "last_cleanup_at", str(now_ms))
+
+            # 调度基准 = 上一轮结束时间；last 缺失/非法就立刻补跑一轮
+            interval_ms = run_interval_min(conn) * 60000
+            last = get_setting(conn, "last_finish_ts", "")
+            try:
+                due = not last or now_ms - int(last) >= interval_ms
+            except (TypeError, ValueError):
+                due = True
+            if due:
+                # 起得来才起轮：锁被占着就下轮再试，别把基准往前推
+                start_run_async(conn, "schedule")
         except Exception:
             pass
         time.sleep(30)
@@ -998,7 +1081,7 @@ class Handler(BaseHTTPRequestHandler):
                     "lastError": dict(last_error) if last_error else None,
                     "runId": rid,
                     "proxyTotal": (active or last)["total"] if (active or last) else 0,
-                    "scheduleHour": int(get_setting(self.conn, "schedule_hour", "2")),
+                    "runIntervalMin": run_interval_min(self.conn),
                     "timeoutMs": int(get_setting(self.conn, "timeout_ms", str(DEF_TIMEOUT_MS))),
                     "checkWorkers": int(get_setting(self.conn, "check_workers", str(DEF_WORKERS))),
                     "checkBatch": int(get_setting(self.conn, "check_batch", str(DEF_BATCH))),
@@ -1074,7 +1157,7 @@ class Handler(BaseHTTPRequestHandler):
             rows = [
                 dict(r)
                 for r in self.conn.execute(
-                    "SELECT id, started_at, finished_at, phase, total, checked, alive, note FROM runs ORDER BY id DESC LIMIT 30"
+                    "SELECT id, started_at, finished_at, phase, total, checked, alive, note FROM runs ORDER BY id DESC LIMIT 10"
                 )
             ]
             return self._json({"rows": rows})
@@ -1138,8 +1221,8 @@ class Handler(BaseHTTPRequestHandler):
             body = self._body()
             if "timeoutMs" in body:
                 set_setting(self.conn, "timeout_ms", str(min(10000, max(500, int(body["timeoutMs"])))))
-            if "scheduleHour" in body:
-                set_setting(self.conn, "schedule_hour", str(min(23, max(0, int(body["scheduleHour"])))))
+            if "runIntervalMin" in body:
+                set_setting(self.conn, "run_interval_min", str(parse_run_interval(body["runIntervalMin"])))
             if "checkWorkers" in body:
                 set_setting(self.conn, "check_workers", str(min(200, max(5, int(body["checkWorkers"])))))
             if "checkBatch" in body:

@@ -109,9 +109,9 @@ function hashBucket(key) {
 }
 
 export async function recordLoginFail(env, ip) {
-  const bucket = Math.floor(Date.now() / 60000);
-  const key = hashBucket(`${ip}|${bucket}`);
+  const minute = Math.floor(Date.now() / 60000);
+  const key = hashBucket(`${ip}|${minute}`);
   await env.DB.prepare(
-    'INSERT INTO login_attempts (bucket, fails) VALUES (?, 1) ON CONFLICT(bucket) DO UPDATE SET fails = fails + 1'
-  ).bind(key).run();
+    'INSERT INTO login_attempts (bucket, minute, fails) VALUES (?, ?, 1) ON CONFLICT(bucket) DO UPDATE SET minute = excluded.minute, fails = fails + 1'
+  ).bind(key, minute).run();
 }

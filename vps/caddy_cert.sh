@@ -70,7 +70,7 @@ setup_caddy() {
 
   mkdir -p /etc/caddy
   if [ -f "$CADDYFILE" ] && ! grep -q "managed by proxypool" "$CADDYFILE" 2>/dev/null; then
-    cp "$CADDYFILE" "${CADDYFILE}.bak.$(date +%s)"
+    cp -f "$CADDYFILE" "${CADDYFILE}.bak"
     warn "已备份原有 Caddyfile"
   fi
 

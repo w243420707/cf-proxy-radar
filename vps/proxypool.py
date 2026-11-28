@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.3.1"
+VERSION = "2.3.2"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -272,6 +272,50 @@ def discover_stale_days(conn):
         return min(60, max(1, int(get_setting(conn, "discover_stale_days", "7"))))
     except (TypeError, ValueError, OverflowError):
         return 7
+
+
+# 默认搜集关键词：一行一个在设置页可改；这里只做老库/空配置的兜底
+DEFAULT_DISCOVER_QUERIES = (
+    "proxy subscription in:name,description,readme,topics",
+    "clash subscription in:name,description,readme,topics",
+    "sing-box subscription in:name,description,readme,topics",
+    "v2ray subscription in:name,description,readme,topics",
+    "hysteria2 subscription in:name,description,readme,topics",
+    "tuic proxy in:name,description,readme,topics",
+    "free proxy list in:name,description,readme,topics",
+    "proxy pool in:name,description,readme,topics",
+    "shadowrocket conf in:name,description,readme,topics",
+    "stash subscription in:name,description,readme,topics",
+    "clash-meta subscription in:name,description,readme,topics",
+    "anytls proxy in:name,description,readme,topics",
+    "订阅 节点 in:name,description,readme,topics",
+    "免费订阅 机场 in:name,description,readme,topics",
+    "节点分享 代理 in:name,description,readme,topics",
+)
+MAX_DISCOVER_QUERIES = 30
+MAX_QUERY_LEN = 120
+
+
+def normalize_queries(text, max_lines=MAX_DISCOVER_QUERIES, max_len=MAX_QUERY_LEN):
+    """关键词规范化：一行一个，跳过空行/# 注释，超长截断，去重，最多 30 行。"""
+    out = []
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if len(s) > max_len:
+            s = s[:max_len]
+        if s in out:
+            continue
+        out.append(s)
+        if len(out) >= max_lines:
+            break
+    return out
+
+
+def discover_queries(conn):
+    """读侧唯一入口；老库没键 / 空串 / 全注释回退默认，不允许 0 组。"""
+    return normalize_queries(get_setting(conn, "discover_queries", "")) or list(DEFAULT_DISCOVER_QUERIES)
 
 
 # ---------------------------------------------------------------- 认证
@@ -1270,28 +1314,41 @@ def start_run_async(conn, reason="manual"):
 
 # ---------------------------------------------------------------- GitHub 自动搜集
 DISCOVER_LOCK = threading.Lock()
-DISCOVER_QUERIES = (
-    "proxy subscription in:name,description,readme,topics",
-    "clash yaml in:name,description,readme,topics",
-    "v2ray sub in:name,description,readme,topics",
-    "订阅 节点 in:name,description,readme,topics",
-    "free proxy list in:name,description,readme,topics",
-)
 DISCOVER_PER_PAGE = 20
 DISCOVER_MAX_REPOS = 30
-DISCOVER_SLEEP = 1.5
+# 搜索走 api.github.com 计入匿名 10 次/分钟，7 秒间隔时任意 60s 窗口最多 9 次，留 1 次余量
+DISCOVER_SEARCH_SLEEP = 7.0
+# README 走 raw.githubusercontent.com 不吃搜索配额，保持原速
+DISCOVER_README_SLEEP = 1.5
 # 抓 http(s) URL：中文/README 里常见用反引号、尖括号、中文标点包住，这里一起截断
 _URL_RE = re.compile(r"https?://[^\s<>\"'`，。；、）)\]}]+")
+# package.json 这类依赖清单虽然带 .json，但不是订阅，直接排除
 _BAD_URL_RE = re.compile(
-    r"(github\.com|shields\.io|badge|travis-ci|codecov|readthedocs|gitbook|\.(png|jpe?g|gif|svg|webp)(\?|$))",
+    r"(github\.com|shields\.io|badge|travis-ci|codecov|readthedocs|gitbook"
+    r"|node_modules/|\.github/|/(package|tsconfig|manifest|composer)\.json(\?|$)"
+    r"|\.(png|jpe?g|gif|svg|webp)(\?|$))",
     re.I,
 )
 _HINT_RE = re.compile(
-    r"(sub|subscribe|subscription|clash|v2ray|vmess|ssr?|trojan|proxy|pool|free|订阅|节点|代理|all\.txt|data\.txt)",
+    r"(sub|subscribe|subscription|clash|clash[-_]?meta|v2ray|vless|vmess|ssr?|trojan|proxy|pool|free"
+    r"|订阅|节点|代理|机场|分享链接"
+    r"|sing[- ]?box|shadowrocket|stash|hysteria2?|tuic|anytls|ss2022|snell"
+    r"|all\.txt|data\.txt)",
     re.I,
 )
-_SHAPE_RE = re.compile(r"(\.txt(\?|$)|/sub|sub\?|subscribe|clash|v2ray|vmess|\.ya?ml(\?|$))", re.I)
-_STRONG_LINE_RE = re.compile(r"(订阅地址|订阅链接|sub\s*url|subscription\s*link|节点链接)", re.I)
+# 只识别 http(s) 链接——裸分享链接（hysteria2:// 等）不能当源去拉取
+_SHAPE_RE = re.compile(
+    r"(\.txt(\?|$)|/sub|sub\?|subscribe|clash|v2ray|vmess|\.ya?ml(\?|$)"
+    r"|\.json(\?|$)|/api/v1/profile)",
+    re.I,
+)
+_STRONG_LINE_RE = re.compile(
+    r"(订阅地址|订阅链接|节点链接|节点订阅|机场订阅|一键订阅|配置链接|导入链接"
+    r"|sing-box\s*订阅|shadowrocket\s*订阅|stash\s*订阅|hysteria2?\s*订阅|tuic\s*订阅"
+    r"|sub\s*url|subscribe\s*url|subscription\s*link|sub\s*link)",
+    re.I,
+)
+
 
 
 def extract_links(text):
@@ -1321,7 +1378,7 @@ def discover_due(conn, now=None):
     return hhmm >= discover_time(conn)
 
 
-def _discover_http(url, timeout=DISCOVER_SLEEP + 8.5):
+def _discover_http(url, timeout=15):
     req = urllib.request.Request(url, headers={
         "User-Agent": "proxypool/2.0",
         "Accept": "application/vnd.github+json",
@@ -1333,9 +1390,12 @@ def _discover_http(url, timeout=DISCOVER_SLEEP + 8.5):
 def discover_once(conn):
     """匿名搜索 GitHub 仓库，读 README 提取候选链接。返回 (links, status, note)。"""
     repos, note, status = [], [], "ok"
-    deadline = time.time() + 180
-    for q in DISCOVER_QUERIES:
-        if time.time() > deadline:
+    queries = discover_queries(conn)
+    # 搜索慢（避开匿名限流），README 快（不吃配额）；两段时间预算分开，互不挤占
+    started = time.time()
+    search_deadline = started + len(queries) * DISCOVER_SEARCH_SLEEP + 60
+    for q in queries:
+        if time.time() > search_deadline:
             status = "timeout"
             break
         api = ("https://api.github.com/search/repositories?q=%s&sort=stars&order=desc&per_page=%d"
@@ -1353,12 +1413,12 @@ def discover_once(conn):
         except urllib.error.HTTPError as exc:
             if exc.code in (403, 429):
                 status = "rate_limited"
-                note.append("GitHub 限流 %d" % exc.code)
+                note.append("GitHub 限流 %d，本轮只处理已搜到的仓库" % exc.code)
                 break
             note.append("搜索失败 %s：%s" % (q, exc.code))
         except Exception as exc:
             note.append("搜索失败 %s：%s" % (q, str(exc)[:80]))
-        time.sleep(DISCOVER_SLEEP)
+        time.sleep(DISCOVER_SEARCH_SLEEP)
 
     # 去重后按 stars 取前 N 个；stars 高的仓库 README 质量更稳
     uniq = {}
@@ -1368,8 +1428,9 @@ def discover_once(conn):
     ranked = sorted(uniq.items(), key=lambda kv: kv[1][1], reverse=True)[:DISCOVER_MAX_REPOS]
 
     links = []
+    readme_deadline = time.time() + 90
     for full, (branch, _stars) in ranked:
-        if time.time() > deadline:
+        if time.time() > readme_deadline:
             status = "timeout"
             break
         raw_url = "https://raw.githubusercontent.com/%s/%s/README.md" % (full, branch)
@@ -1379,7 +1440,7 @@ def discover_once(conn):
         except Exception:
             # 单个仓库 README 拿不到很常见（无 README / 大小写不同），不影响整轮
             pass
-        time.sleep(DISCOVER_SLEEP)
+        time.sleep(DISCOVER_README_SLEEP)
     return list(dict.fromkeys(links)), status, "；".join(note)[:500]
 
 
@@ -1784,6 +1845,7 @@ class Handler(BaseHTTPRequestHandler):
                     "discoverTime": discover_time(self.conn),
                     "discoverDailyCap": discover_daily_cap(self.conn),
                     "discoverStaleDays": discover_stale_days(self.conn),
+                    "discoverQueries": "\n".join(discover_queries(self.conn)),
                     "lastDiscover": dict(row) if (row := self.conn.execute(
                         "SELECT * FROM discover_log WHERE status<>'running' ORDER BY id DESC LIMIT 1"
                     ).fetchone()) else None,
@@ -1994,6 +2056,10 @@ class Handler(BaseHTTPRequestHandler):
             if "discoverTime" in body:
                 v = str(body["discoverTime"]).strip()
                 set_setting(self.conn, "discover_time", v if DISCOVER_TIME_RE.match(v) else "03:30")
+            if "discoverQueries" in body:
+                raw = body.get("discoverQueries")
+                raw = "" if raw is None else str(raw)
+                set_setting(self.conn, "discover_queries", "\n".join(normalize_queries(raw)))
             for key, store_key, cap, default in (
                 ("discoverDailyCap", "discover_daily_cap", 50, 10),
                 ("discoverStaleDays", "discover_stale_days", 60, 7),

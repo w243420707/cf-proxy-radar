@@ -283,6 +283,13 @@ APP_BODY = r"""
         <div class="row"><span class="lab">搜集时刻</span><input id="discoverTime" type="time" style="width:110px"><button id="saveDiscoverTime">保存</button><span class="muted" style="font-size:12px">本地时区，24 小时制，每天到点搜一次</span></div>
         <div class="row"><span class="lab">每日新增上限</span><input id="discoverDailyCap" type="number" min="1" max="50" step="1" style="width:110px"><button id="saveDiscoverCap">保存</button><span class="muted" style="font-size:12px">防止一次搜到太多低质量源拖慢检测</span></div>
         <div class="row"><span class="lab">淘汰天数</span><input id="discoverStaleDays" type="number" min="1" max="60" step="1" style="width:110px"><button id="saveDiscoverStale">保存</button><span class="muted" style="font-size:12px">自动源连续这么多天没有可用节点就淘汰</span></div>
+        <div class="row" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
+          <span class="lab" style="align-self:flex-start">搜集关键词</span>
+          <textarea id="discoverQueries" name="ppr_discover_queries" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" rows="7" maxlength="4096" placeholder="一行一个，留空恢复默认（15 组）" style="flex:1;min-width:260px;resize:vertical"></textarea>
+          <button id="saveDiscoverQueries" style="align-self:flex-start">保存</button>
+          <button id="resetDiscoverQueries" style="align-self:flex-start">恢复默认</button>
+        </div>
+        <div class="muted" style="font-size:12px;margin-top:4px">一行一个关键词，默认 15 组；组数越多每轮越久（每组间隔 7 秒，建议不超过 20 组，上限 30 组）。带上 in:name,description,readme,topics 命中更稳；# 开头是注释，重复行自动去掉；留空 = 恢复默认。</div>
         <div class="row" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border)">
           <input id="oldPw" type="password" placeholder="原密码" style="width:140px">
           <input id="newPw" type="password" placeholder="新密码（≥8 位）" style="width:170px">
@@ -419,8 +426,10 @@ function loadState(){
     el('discoverTime').value=d.discoverTime||'03:30';
     el('discoverDailyCap').value=d.discoverDailyCap||10;
     el('discoverStaleDays').value=d.discoverStaleDays||7;
+    el('discoverQueries').value=d.discoverQueries||'';
+    var nq=(d.discoverQueries||'').split('\n').filter(Boolean).length;
     var last=d.lastDiscover;
-    el('discoverSummary').textContent='每天 '+(d.discoverTime||'03:30')+' 搜集 · '+
+    el('discoverSummary').textContent='每天 '+(d.discoverTime||'03:30')+' 搜集 · '+nq+' 组关键词 · '+
       (last?('上次找到 '+(last.found||0)+' 条 / 新增 '+(last.added||0)+' 条'+
              (last.pruned?(' / 淘汰 '+last.pruned+' 条'):'')+
              (last.status!=='ok'?('（'+last.status+'）'):'')):'还没搜集过')+
@@ -722,10 +731,16 @@ el('saveDiscoverEnabled').onclick=function(){saveSetting({discoverEnabled:el('di
 el('saveDiscoverTime').onclick=function(){saveSetting({discoverTime:el('discoverTime').value});};
 el('saveDiscoverCap').onclick=function(){saveSetting({discoverDailyCap:Number(el('discoverDailyCap').value)});};
 el('saveDiscoverStale').onclick=function(){saveSetting({discoverStaleDays:Number(el('discoverStaleDays').value)});};
+function saveQueries(text,msg){
+  api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({discoverQueries:text})})
+    .then(function(){loadState();toast(msg||'已保存');});
+}
+el('saveDiscoverQueries').onclick=function(){saveQueries(el('discoverQueries').value,'已保存关键词');};
+el('resetDiscoverQueries').onclick=function(){el('discoverQueries').value='';saveQueries('','已恢复默认关键词');};
 el('discoverNow').onclick=function(){
   var btn=el('discoverNow');btn.disabled=true;
   api('/api/discover-now',{method:'POST'}).then(function(d){
-    toast(d.message||'已开始搜集');
+    toast((d.message||'已开始搜集')+'，后台约需 3–6 分钟，可稍后刷新');
     setTimeout(function(){btn.disabled=false;loadDiscovered();loadPruned();loadState();},8000);
   }).catch(function(){btn.disabled=false;toast('触发失败');});
 };

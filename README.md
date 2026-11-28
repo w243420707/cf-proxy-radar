@@ -5,7 +5,7 @@
 
 | 方式 | 适合 | 状态 |
 |---|---|---|
-| **VPS 版（推荐）** | 有台 Linux 小鸡，想跑全量、想稳 | v2.3.7，单文件 Python，零第三方依赖 |
+| **VPS 版（推荐）** | 有台 Linux 小鸡，想跑全量、想稳 | v2.3.8，单文件 Python，零第三方依赖 |
 | Cloudflare Worker 版 | 没有服务器，只想白嫖 | v1.0.3，受免费额度限制，见下方说明 |
 
 ---
@@ -191,6 +191,8 @@ python3 /opt/proxypool/proxypool.py --data /opt/proxypool/data.db --reset-passwo
 ---
 
 ## 更新日志
+
+- **v2.3.8**（2026-11-29）：修「AI 翻译测试一直提示调用失败，但接口明明是好的」。根因是 Python 默认的 `Python-urllib` User-Agent 被 Cloudflare 按指纹拦掉，返回 403 `error code: 1010`，跟密钥无关。现在请求固定使用 `WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0` 作为 UA，并带 `Accept: application/json`；同时把真实错误显示出来（如 `HTTP 401 {"code":"INVALID_API_KEY"}`），不再只说「调用失败」。另外密钥粘贴时带 `Bearer ` 前缀会自动去掉，避免出现 `Bearer Bearer xxx`。
 
 - **v2.3.7**（2026-11-29）：除登录页外，所有输入框彻底禁掉浏览器和密码管理器的自动填充。原来只有搜索框、代理源输入框加了防护，检测参数里的数字/时间框、AI 配置和改密码框仍会被塞进账号。现在统一加 `autocomplete="new-password"`、`data-lpignore`、`data-form-type="other"` 并重写随机 name，页面脚本也会兜底处理一遍；登录页的用户名/密码保持原样，不影响正常登录和密码管理器。
 

@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.3.7"
+VERSION = "2.3.8"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -655,14 +655,14 @@ def parse_line(line):
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 def _geo_translate_request(texts, base_url, api_key, model, timeout=30):
-    """批量调用兼容 OpenAI 接口的模型翻译一批英文地名。返回 (translated_list, ok_flag)。
-    如果 base_url / api_key / model 任意为空，直接返回原文列表且 ok_flag=False，不报错。
+    """批量调用兼容 OpenAI 接口的模型翻译一批英文地名。返回 (translated_list, ok, err)。
+    base_url / api_key / model 任意为空时直接返回原文且 ok=False。
     """
     if not (base_url and api_key and model):
-        return texts, False
+        return texts, False, "Base URL、密钥、模型都要填"
+    # 有的用户会把整段 "Bearer xxx" 粘进来，去掉前缀避免变成 "Bearer Bearer xxx"
+    api_key = re.sub(r"^\s*Bearer\s+", "", str(api_key), flags=re.I).strip().strip('"').strip("'")
     try:
-        import urllib.request, urllib.parse, json, time
-        # OpenAI 兼容格式：POST /v1/chat/completions
         payload = {
             "model": model,
             "messages": [
@@ -678,6 +678,9 @@ def _geo_translate_request(texts, base_url, api_key, model, timeout=30):
         req = urllib.request.Request(url, data=data, headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
+            # Python 默认 UA 会被 Cloudflare 按指纹拦成 403（error code 1010），跟密钥无关
+            "User-Agent": "WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0",
+            "Accept": "application/json",
         })
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             result = json.loads(resp.read().decode("utf-8", "replace"))
@@ -693,10 +696,18 @@ def _geo_translate_request(texts, base_url, api_key, model, timeout=30):
         # 未命中的保留原文
         while len(out) < len(texts):
             out.append(texts[len(out)])
-        return out, True
+        if not choices:
+            return texts, False, "接口返回里没有 choices，检查模型名"
+        return out, True, ""
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read().decode("utf-8", "replace")[:300]
+        except Exception:
+            pass
+        return texts, False, "HTTP %s %s" % (e.code, body)
     except Exception as e:
-        # 翻译出错：返回原文，不中断整轮
-        return texts, False
+        return texts, False, str(e)[:300]
 
 
 def _needs_translate(text, cc):
@@ -738,10 +749,10 @@ def _resolve_places(conn, pairs):
     if todo and base and key and model:
         for i in range(0, len(todo), 40):
             chunk = todo[i : i + 40]
-            out, ok = _geo_translate_request(chunk, base, key, model)
+            out, ok, err = _geo_translate_request(chunk, base, key, model)
             if not ok:
                 # 接口失败就整轮不翻，保留英文，避免反复打接口
-                sys.stderr.write("[geo] AI 翻译失败，本轮保留英文地名\n")
+                sys.stderr.write("[geo] AI 翻译失败：%s\n" % err)
                 break
             for src, zh in zip(chunk, out):
                 zh = (zh or "").strip()
@@ -2261,9 +2272,9 @@ class Handler(BaseHTTPRequestHandler):
             model = str(body.get("aiModel") or get_setting(self.conn, "ai_model", "")).strip()
             if not (base and key and model):
                 return self._json({"ok": False, "error": "Base URL、密钥、模型都要填"})
-            out, ok = _geo_translate_request(["New York", "Tokyo", "London"], base, key, model)
+            out, ok, err = _geo_translate_request(["New York", "Tokyo", "London"], base, key, model)
             if not ok:
-                return self._json({"ok": False, "error": "调用失败，检查地址 / 密钥 / 模型"})
+                return self._json({"ok": False, "error": err or "调用失败"})
             return self._json({"ok": True, "sample": " / ".join(x for x in out[:3] if x)})
 
         if path == "/api/stop":

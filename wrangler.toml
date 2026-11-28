@@ -1,0 +1,20 @@
+name = "proxypool"
+main = "worker/src/index.js"
+compatibility_date = "2026-11-01"
+
+# 备用部署方式（本机不装 wrangler，正式部署走 deploy/deploy.py）。
+# 使用前先把 database_id 换成自己的 D1：
+#   npx wrangler d1 create proxypool
+#   npx wrangler secret put APP_SECRET
+#   npx wrangler deploy
+
+[[d1_databases]]
+binding = "DB"
+database_name = "proxypool"
+database_id = "REPLACE_WITH_YOUR_D1_ID"
+
+[triggers]
+crons = ["* * * * *"]
+
+[observability]
+enabled = true

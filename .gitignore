@@ -1,0 +1,8 @@
+# 仅本地凭据，禁止提交
+CF.TXT
+.dev.vars
+.wrangler/
+__pycache__/
+*.pyc
+.DS_Store
+node_modules/

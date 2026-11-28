@@ -64,12 +64,14 @@ copy_files() {
     # 脚本被单独下载时，回退到同级目录 / 当前目录
     if [ -f "./proxypool.py" ]; then here="$(pwd)"; fi
   fi
-  if [ ! -f "$here/proxypool.py" ] || [ ! -f "$here/ui_html.py" ]; then
-    err "找不到 proxypool.py / ui_html.py。请在项目目录内运行本脚本。"
+  if [ ! -f "$here/proxypool.py" ] || [ ! -f "$here/ui_html.py" ] || [ ! -f "$here/nodes.py" ] || [ ! -f "$here/cores.py" ]; then
+    err "找不到 proxypool.py / ui_html.py / nodes.py / cores.py。请在项目目录内运行本脚本。"
     exit 1
   fi
   install -m 644 "$here/proxypool.py" "$APP_DIR/proxypool.py"
   install -m 644 "$here/ui_html.py" "$APP_DIR/ui_html.py"
+  install -m 644 "$here/nodes.py" "$APP_DIR/nodes.py"
+  install -m 644 "$here/cores.py" "$APP_DIR/cores.py"
 }
 
 deployed_version() {
@@ -89,6 +91,7 @@ WorkingDirectory=${APP_DIR}
 ExecStart=/usr/bin/env python3 ${APP_DIR}/proxypool.py --port ${PORT} --data ${APP_DIR}/data.db
 Restart=always
 RestartSec=5
+LimitNOFILE=65535
 StandardOutput=append:${APP_DIR}/service.log
 StandardError=append:${APP_DIR}/service.log
 
@@ -300,7 +303,7 @@ menu() {
   while true; do
     load_conf
     say ""
-    say "${C_ACC}Proxy Pool Radar${C_RESET} ${C_DIM}v2.0.9${C_RESET}"
+    say "${C_ACC}Proxy Pool Radar${C_RESET} ${C_DIM}v2.1.0${C_RESET}"
     hr
     say "  1) 安装"
     say "  2) 更新"

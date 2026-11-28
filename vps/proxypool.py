@@ -26,12 +26,14 @@ import struct
 import sys
 import threading
 import time
+from nodes import parse_share_link, parse_subscription, node_fingerprint, export_v2ray, export_clash, export_singbox, node_display_name
+from cores import core_status, probe_nodes, validate_singbox
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.0.9"
+VERSION = "2.1.0"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -130,8 +132,36 @@ def init_db(conn):
           PRIMARY KEY (run_id, country_code, proto, alive)
         );
         CREATE TABLE IF NOT EXISTS login_attempts (bucket INTEGER PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS nodes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          fp TEXT UNIQUE,
+          proto TEXT NOT NULL,
+          server TEXT NOT NULL,
+          port INTEGER NOT NULL,
+          secret TEXT NOT NULL DEFAULT '',
+          params TEXT NOT NULL DEFAULT '',
+          name_hint TEXT,
+          source_id INTEGER NOT NULL DEFAULT 0,
+          first_seen INTEGER NOT NULL,
+          last_seen INTEGER NOT NULL,
+          fail_streak INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS node_results (
+          run_id INTEGER NOT NULL,
+          node_id INTEGER NOT NULL,
+          alive INTEGER NOT NULL DEFAULT 0,
+          latency_ms INTEGER,
+          exit_ip TEXT,
+          error TEXT,
+          checked_at INTEGER,
+          PRIMARY KEY (run_id, node_id)
+        );
         """
     )
+    # 订阅源标记：老行默认 list（纯文本 ip:port），语义正确
+    scols = {r["name"] for r in conn.execute("PRAGMA table_info(sources)")}
+    if "kind" not in scols:
+        conn.execute("ALTER TABLE sources ADD COLUMN kind TEXT NOT NULL DEFAULT 'list'")
     # 轻量迁移：老库补字段
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(proxies)")}
     if "fail_streak" not in cols:
@@ -619,7 +649,7 @@ def run_pipeline(conn, reason="manual"):
 
     try:
         # --- ingest（源并发拉取 + 入库前先去重）
-        sources = [r["url"] for r in conn.execute("SELECT url FROM sources WHERE enabled = 1")]
+        sources = [r["url"] for r in conn.execute("SELECT url FROM sources WHERE enabled = 1 AND COALESCE(kind,'list')='list'")]
 
         def fetch(url):
             try:
@@ -652,6 +682,34 @@ def run_pipeline(conn, reason="manual"):
                 ],
             )
             conn.commit()
+
+        # --- 订阅源：全类型节点解析入库
+        sub_sources = [r["url"] for r in conn.execute(
+            "SELECT url FROM sources WHERE enabled = 1 AND kind = 'sub'")]
+        node_count = 0
+        if sub_sources:
+            with ThreadPoolExecutor(max_workers=min(4, len(sub_sources))) as ex:
+                sub_texts = list(ex.map(fetch, sub_sources))
+            seen = {}
+            for text in sub_texts:
+                try:
+                    parsed, _skipped = parse_subscription(text)
+                except Exception as exc:
+                    sys.stderr.write("[sub] 解析失败：%s\n" % exc)
+                    continue
+                for item in parsed:
+                    seen.setdefault(node_fingerprint(item), item)
+            if seen:
+                conn.executemany(
+                    "INSERT INTO nodes (fp, proto, server, port, secret, params, name_hint, source_id, first_seen, last_seen)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(fp) DO UPDATE SET last_seen=excluded.last_seen, first_seen=min(first_seen,excluded.first_seen)",
+                    [(fp, n["proto"], n["server"], n["port"], n.get("secret", ""),
+                      json.dumps(n.get("params", {}), ensure_ascii=False), n.get("name_hint", ""), 0, now, now)
+                     for fp, n in seen.items()],
+                )
+                conn.commit()
+                node_count = len(seen)
 
         all_rows = conn.execute(
             "SELECT id, proto, host, port, username, password, fail_streak FROM proxies WHERE last_seen >= ? ORDER BY id",

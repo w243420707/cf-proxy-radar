@@ -56,6 +56,8 @@ APP_CSS = r"""
 header{position:sticky;top:0;z-index:30;background:color-mix(in srgb,var(--bg) 90%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--border)}
 .hd{max-width:1240px;margin:0 auto;padding:13px 22px;display:flex;align-items:center;gap:12px}
 .hd .brand{display:flex;align-items:center;gap:9px;font-weight:500}
+.ver-tag{font-size:11px;color:var(--muted);border:1px solid var(--border);border-radius:6px;padding:1px 6px;
+  font-family:var(--mono);letter-spacing:.02em;white-space:nowrap}
 .hd .sp{flex:1}
 .pill{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--muted);border:1px solid var(--border);border-radius:99px;padding:2px 9px}
 .pill .led{width:6px;height:6px;border-radius:50%;background:var(--muted)}
@@ -137,14 +139,14 @@ LOGIN_HTML = (
     '<div class="side"><div class="brand"><span class="dot"></span>代理池雷达</div>'
     '<div><div class="headline">每天扫一遍免费代理，<span>只留下真正能用的。</span></div>'
     '<div class="meta" style="margin-top:18px">串行探测 · 3 秒超时 · 按出口地区归组</div></div>'
-    '<div class="meta">VPS · SQLite · systemd</div></div>'
+    '<div class="meta">VPS · SQLite · systemd · v__APP_VERSION__</div></div>'
     '<div class="form-side"><form class="card" id="f">'
     "<h1>管理登录</h1><p>仅授权账号可查看检测结果。</p>"
     '<div class="field"><label>用户名</label><input id="u" autocomplete="username" required></div>'
     '<div class="field"><label>密码</label><input id="p" type="password" autocomplete="current-password" required></div>'
     '<button class="primary submit" type="submit" id="go">登录</button>'
     '<div class="err" id="e"></div>'
-    '<div class="foot">密码在安装时生成，可在后台修改。</div>'
+    '<div class="foot">密码在安装时生成，可在后台修改。<br><span class="mono muted">v__APP_VERSION__</span></div>'
     "</form></div></div>"
     "<script>"
     'var f=document.getElementById("f"),e=document.getElementById("e"),go=document.getElementById("go");'
@@ -160,6 +162,7 @@ LOGIN_HTML = (
 APP_BODY = r"""
 <header><div class="hd">
   <div class="brand"><span class="dot" style="width:8px;height:8px;border-radius:50%;background:var(--accent);display:inline-block"></span>代理池雷达</div>
+  <span class="ver-tag" title="当前运行的版本，更新后这里会变">v__APP_VERSION__</span>
   <span class="pill" id="phasePill"><span class="led"></span><span id="phaseText">空闲</span></span>
   <nav class="nav">
     <button data-view="dashboard" class="on">仪表盘</button>
@@ -244,7 +247,7 @@ APP_BODY = r"""
         </div>
       </div>
       <div class="panel hide" id="tab-runs"><div id="runsList" class="muted">加载中…</div></div>
-      <p class="ver">Proxy Pool Radar v__APP_VERSION__ · 更新后请确认这里版本号变了</p>
+      <p class="ver">Proxy Pool Radar v__APP_VERSION__ · 顶栏徽标、登录页左下角都是这个号，对不上就是没更新成功</p>
     </section>
   </main>
 </div>

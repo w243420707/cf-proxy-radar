@@ -129,6 +129,7 @@ def _parse_vmess(link: str) -> Node | None:
         "pbk": pbk,
         "sid": sid,
         "fp": fp,
+        "insecure": "true" if (obj.get("skip-cert-verify") or obj.get("allowInsecure")) else "",
     }
     try:
         port = int(obj.get("port") or 443)
@@ -164,7 +165,7 @@ def _parse_userinfo_link(link: str, kind: str) -> Node | None:
     params["network"] = params.get("network") or params.get("type") or ""
     params["sni"] = params.get("sni") or params.get("serverName") or params.get("server_name") or ""
     params["host"] = params.get("host") or ""
-    params["path"] = params.get("path") or ""
+    params["path"] = params.get("path") or params.get("serviceName") or params.get("service_name") or ""
     params["security"] = params.get("security") or ("tls" if params["sni"] else "")
     params["alpn"] = ",".join(_alpn_list(params.get("alpn")))
     if password:
@@ -751,6 +752,9 @@ def export_clash(nodes):
                 ws.append("Host: " + _yaml_str(p["host"]))
             if ws:
                 lines.append("    ws-opts: {" + ", ".join(ws) + "}")
+        if network == "grpc" and (p.get("path") or p.get("serviceName") or p.get("service_name")):
+            svc = p.get("path") or p.get("serviceName") or p.get("service_name")
+            lines.append("    grpc-opts: {grpc-service-name: " + _yaml_str(svc) + "}")
         if is_https or p.get("security") in ("tls", "reality") or p.get("sni"):
             lines.append("    tls: true")
             if p.get("sni"):

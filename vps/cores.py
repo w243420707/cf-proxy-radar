@@ -111,6 +111,10 @@ def _proxy_block(name, node):
                 opts.append("headers: {Host: %s}" % _yaml_quote(params["host"]))
             if opts:
                 lines.append("    ws-opts: {%s}" % ", ".join(opts))
+        if network == "grpc":
+            svc = params.get("path") or params.get("serviceName") or params.get("service_name")
+            if svc:
+                lines.append("    grpc-opts: {grpc-service-name: %s}" % _yaml_quote(svc))
         if params.get("security") in ("tls", "reality") or params.get("sni"):
             lines.append('    tls: true')
             if params.get("sni"):

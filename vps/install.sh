@@ -114,6 +114,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=PPR_HOME=${APP_DIR}
 WorkingDirectory=${APP_DIR}
 ExecStart=/usr/bin/env python3 ${APP_DIR}/proxypool.py --port ${PORT} --data ${APP_DIR}/data.db
 Restart=always
@@ -127,6 +128,130 @@ WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
   systemctl enable "$APP_NAME" >/dev/null 2>&1
+}
+
+install_cores() {
+  # 分享链接节点（vmess/vless/ss/SSR/…）必须靠 mihomo 起本地监听才能测活；
+  # sing-box 只用于校验导出的配置。两者都放到 ${APP_DIR}/bin，跟 cores.py 的
+  # PPR_HOME 默认路径一致。
+  local bin_dir="${APP_DIR}/bin"
+  local arch m_arch s_arch
+  mkdir -p "$bin_dir" "$APP_DIR/run"
+  arch="$(uname -m)"
+  case "$arch" in
+    x86_64|amd64) m_arch="amd64"; s_arch="amd64" ;;
+    aarch64|arm64) m_arch="arm64"; s_arch="arm64" ;;
+    armv7l|armv6l) m_arch="armv7"; s_arch="armv7" ;;
+    *) warn "未识别架构 ${arch}，跳过内核下载；分享链接节点将无法测活"; return 0 ;;
+  esac
+
+  say "检查测活内核（mihomo / sing-box）…"
+  python3 - "$bin_dir" "$m_arch" "$s_arch" <<'PY'
+import io, json, os, subprocess, sys, tarfile, urllib.request
+
+bin_dir, m_arch, s_arch = sys.argv[1], sys.argv[2], sys.argv[3]
+changed = False
+
+def api(repo):
+    req = urllib.request.Request(
+        "https://api.github.com/repos/%s/releases/latest" % repo,
+        headers={"User-Agent": "proxypool-radar", "Accept": "application/vnd.github+json"},
+    )
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return json.load(r)
+
+def installed(path, args, needle):
+    if not os.path.isfile(path) or not os.access(path, os.X_OK):
+        return False
+    try:
+        p = subprocess.run([path] + args, capture_output=True, text=True, timeout=8)
+        return needle in ((p.stdout or "") + (p.stderr or ""))
+    except Exception:
+        return False
+
+def fetch(asset):
+    req = urllib.request.Request(
+        asset["browser_download_url"],
+        headers={"User-Agent": "proxypool-radar"},
+    )
+    with urllib.request.urlopen(req, timeout=180) as r:
+        return r.read()
+
+def write_exec(path, data):
+    global changed
+    tmp = path + ".new"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, path)
+    changed = True
+
+try:
+    rel = api("MetaCubeX/mihomo")
+    tag = rel.get("tag_name", "")
+    assets = [a for a in rel.get("assets", []) if a.get("name")]
+    names = [a["name"] for a in assets]
+    preferred = [
+        "mihomo-linux-%s-%s.gz" % (m_arch, tag),
+        "mihomo-linux-%s-v1-%s.gz" % (m_arch, tag),
+        "mihomo-linux-%s-compatible-%s.gz" % (m_arch, tag),
+    ]
+    name = next((p for p in preferred if p in names), None)
+    if not name:
+        name = next((n for n in names if n.startswith("mihomo-linux-%s-" % m_arch)
+                     and n.endswith(".gz") and tag in n), None)
+    path = os.path.join(bin_dir, "mihomo")
+    if not name:
+        print("  ! mihomo：没有适配 %s 的发行包" % m_arch)
+    elif installed(path, ["-v"], tag):
+        print("  ✓ mihomo 已是 %s" % tag)
+    else:
+        import gzip
+        asset = next(a for a in assets if a["name"] == name)
+        write_exec(path, gzip.decompress(fetch(asset)))
+        print("  ✓ mihomo 已安装 %s" % tag)
+except Exception as exc:
+    print("  ! mihomo 安装失败：%s" % exc)
+
+try:
+    rel = api("SagerNet/sing-box")
+    tag = rel.get("tag_name", "")
+    version = tag[1:] if tag.startswith("v") else tag
+    assets = [a for a in rel.get("assets", []) if a.get("name")]
+    names = [a["name"] for a in assets]
+    preferred = [
+        "sing-box-%s-%s.tar.gz" % (version, s_arch),
+        "sing-box-%s-%s-glibc.tar.gz" % (version, s_arch),
+        "sing-box-%s-%s-musl.tar.gz" % (version, s_arch),
+    ]
+    name = next((p for p in preferred if p in names), None)
+    if not name:
+        name = next((n for n in names if n.startswith("sing-box-%s-%s-" % (version, s_arch))
+                     and n.endswith(".tar.gz")), None)
+    path = os.path.join(bin_dir, "sing-box")
+    if not name:
+        print("  ! sing-box：没有适配 %s 的发行包" % s_arch)
+    elif installed(path, ["version"], version):
+        print("  ✓ sing-box 已是 %s" % version)
+    else:
+        asset = next(a for a in assets if a["name"] == name)
+        with tarfile.open(fileobj=io.BytesIO(fetch(asset)), mode="r:gz") as tf:
+            member = next((m for m in tf.getmembers()
+                           if m.isfile() and os.path.basename(m.name) == "sing-box"), None)
+            if not member:
+                raise RuntimeError("压缩包里找不到 sing-box 可执行文件")
+            data = tf.extractfile(member).read()
+        write_exec(path, data)
+        print("  ✓ sing-box 已安装 %s" % version)
+except Exception as exc:
+    print("  ! sing-box 安装失败：%s" % exc)
+
+if changed:
+    flag = os.path.join(os.path.dirname(bin_dir), "run", "cores-updated")
+    with open(flag, "w") as f:
+        f.write("1")
+PY
+  chmod 755 "$bin_dir"/mihomo "$bin_dir"/sing-box 2>/dev/null || true
 }
 
 setup_logrotate() {
@@ -171,6 +296,7 @@ do_install() {
 
   mkdir -p "$APP_DIR"
   copy_files
+  install_cores
   write_conf
 
   say ""
@@ -246,6 +372,7 @@ do_update() {
   if ! validate_deployed_code; then
     exit 1
   fi
+  install_cores
   setup_logrotate
   if ! systemctl restart "$APP_NAME"; then
     show_service_failure
@@ -256,6 +383,17 @@ do_update() {
     say "版本：${before:-无} → ${C_OK}$(deployed_version)${C_RESET}"
     ok "已更新并重启（数据保留）"
     say "${C_DIM}打开设置页，最底部应显示对应版本号；对不上说明没更新成功${C_RESET}"
+    if [ -f "${APP_DIR}/run/cores-updated" ]; then
+      python3 - "${APP_DIR}/data.db" <<'PY'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("INSERT OR REPLACE INTO settings (k, v) VALUES ('last_finish_ts', '0')")
+conn.commit()
+conn.close()
+PY
+      rm -f "${APP_DIR}/run/cores-updated"
+      say "${C_DIM}测活内核有更新，已安排下一轮检测（约 30 秒内自动开始）${C_RESET}"
+    fi
   else
     show_service_failure
     exit 1

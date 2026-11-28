@@ -45,7 +45,7 @@ a:hover{text-decoration:underline}
     <div><span class="k">账号</span><b>admin</b></div>
     <div><span class="k">密码</span><b>admin123</b>（建议登录后立刻改）</div>
     <div><span class="k">仓库</span><a href="https://github.com/w243420707/cf-proxy-radar">cf-proxy-radar</a></div>
-    <div><span class="k">本次验证</span><b>v2.3.1 · 内核阶段停止</b></div>
+    <div><span class="k">本次验证</span><b>v2.3.3 · 订阅快照发布</b></div>
   </div>
 
   <div class="step">
@@ -138,6 +138,17 @@ a:hover{text-decoration:underline}
       <p>设置页把「运行间隔（分钟）」改成 <code>2</code> 并保存（默认 1440 分钟、最小 1、无上限；从上轮真正跑完开始计时，中途重启不算跑完，升级后先跑一轮）。cron 仍是 <code>* * * * *</code>（每分钟一个 tick，由代码判断是否到点）。</p>
       <div class="exp">约 2 分钟后「运行历史」出现一条自动触发的记录（note 为 <code>schedule</code>）；再等几轮，历史只保留最近 10 条。</div>
       <p>顺手核对磁盘封顶：代理与 IP 归属地缓存只留 30 天、登录失败记录只留 24 小时；<code>/opt/proxypool/service.log</code> 有轮转文件，保留 7 天、单个不超过 50MB。轮转文件要等首次轮转才出现，当场看不到可执行 <code>logrotate -f /etc/logrotate.d/proxypool</code> 触发后再核对。</p>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">11</div>
+    <div>
+      <h3>检测期间订阅不空档，跑完才整体换</h3>
+      <p>先打开 <code>/all.txt</code> 与 <code>/sub/v2ray</code> 看当前内容，记下响应头里的 <code>X-Run-Id</code>。点「立即检测」，在检测进行中反复刷新这两个地址。</p>
+      <div class="exp">检测中每次返回的内容、行数、<code>X-Run-Id</code>、<code>X-Snapshot-At</code> 都不变；本轮跑完后才一次性换成新内容，<code>X-Run-Id</code> 才变化。</div>
+      <p>检测中点「停止」，或故意让一轮失败，再刷新订阅。</p>
+      <div class="exp">仍返回上一轮快照，不会空、不会半截；只有跑完的一轮才会发布。若某一轮所有代理都不通，跑完后订阅按实测变空。</div>
     </div>
   </div>
 

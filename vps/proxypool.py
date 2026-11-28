@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.3.2"
+VERSION = "2.3.3"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -179,6 +179,13 @@ def init_db(conn):
         CREATE TABLE IF NOT EXISTS source_blacklist (
           url TEXT PRIMARY KEY, created_at INTEGER NOT NULL, reason TEXT
         );
+        CREATE TABLE IF NOT EXISTS subscription_snapshot (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          run_id INTEGER NOT NULL,
+          published_at INTEGER NOT NULL,
+          node_count INTEGER NOT NULL,
+          payload TEXT NOT NULL
+        );
         """
     )
     # 订阅源标记：老行默认 list（纯文本 ip:port），语义正确
@@ -219,6 +226,9 @@ def init_db(conn):
     conn.execute("UPDATE ip_geo SET country_code='UNKNOWN' WHERE TRIM(country_code)=''")
     conn.execute("UPDATE ip_geo SET country='未知' WHERE TRIM(country)=''")
     conn.commit()
+    # 升级引导：老库没有快照时，从最近一轮有结果的已完成检测补一份，
+    # 否则升级后到下一轮跑完前，订阅会一直空着——那等于换了种方式制造空档。
+    bootstrap_snapshot(conn)
 
 
 def get_setting(conn, key, default=None):
@@ -867,6 +877,162 @@ def subscription_nodes(conn, rid=None):
     return nodes
 
 
+# ---------------------------------------------------------------- 订阅快照
+def build_snapshot_payload(conn, rid):
+    """把某一轮的结果整理成可发布的数据；GET 时只读这份，不再现查当前轮。"""
+    nodes = subscription_nodes(conn, rid) if rid else []
+    basic_nodes = None
+    basic_run_id = None
+    if nodes and not any(n["proto"] in ("http", "https", "socks4", "socks5") for n in nodes):
+        # 保留 v2.2.3 的回退：这轮只跑出分享链接节点时，/all-basic.txt
+        # 仍给最近一轮确实有传统代理存活的完整结果。回退在发布时算好，
+        # GET 只读快照，不会在检测中途因当前轮半截结果而改变。
+        row = conn.execute(
+            "SELECT MAX(r.run_id) rid FROM run_results r "
+            "JOIN proxies p ON p.id=r.proxy_id "
+            "JOIN runs s ON s.id=r.run_id "
+            "WHERE r.alive=1 AND s.phase='done' "
+            "AND p.proto IN ('http','https','socks4','socks5')"
+        ).fetchone()
+        if row and row["rid"]:
+            basic_run_id = int(row["rid"])
+            basic_nodes = subscription_nodes(conn, basic_run_id)
+    return {
+        "nodes": nodes,
+        "basic_nodes": basic_nodes,
+        "basic_run_id": basic_run_id,
+    }
+
+
+def publish_snapshot(conn, rid):
+    """单条 upsert 替换唯一快照行：读者只会看到提交前或提交后的完整一份。"""
+    payload = build_snapshot_payload(conn, rid)
+    now = int(time.time() * 1000)
+    with DB_LOCK:
+        conn.execute(
+            "INSERT INTO subscription_snapshot (id, run_id, published_at, node_count, payload) "
+            "VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+            "run_id=excluded.run_id, published_at=excluded.published_at, "
+            "node_count=excluded.node_count, payload=excluded.payload",
+            (rid, now, len(payload["nodes"]), json.dumps(payload, ensure_ascii=False)),
+        )
+        conn.commit()
+
+
+def bootstrap_snapshot(conn):
+    """老库升级时补第一份快照；已有快照一行都不碰。"""
+    if conn.execute("SELECT 1 FROM subscription_snapshot WHERE id=1").fetchone():
+        return
+    rid = subscription_run_id(conn)
+    payload = build_snapshot_payload(conn, rid) if rid else {
+        "nodes": [], "basic_nodes": None, "basic_run_id": None,
+    }
+    with DB_LOCK:
+        conn.execute(
+            "INSERT INTO subscription_snapshot (id, run_id, published_at, node_count, payload) "
+            "VALUES (1, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            (rid, int(time.time() * 1000), len(payload["nodes"]),
+             json.dumps(payload, ensure_ascii=False)),
+        )
+        conn.commit()
+
+
+def load_snapshot(conn):
+    """快照缺失/损坏时返回空结构，所有订阅地址仍 200，不 404/500。"""
+    empty = {
+        "rid": 0, "published_at": 0, "nodes": [],
+        "basic_nodes": None, "basic_run_id": None,
+    }
+    try:
+        row = conn.execute(
+            "SELECT run_id, published_at, payload FROM subscription_snapshot WHERE id=1"
+        ).fetchone()
+        if not row:
+            return empty
+        data = json.loads(row["payload"])
+
+        def usable(value):
+            if not isinstance(value, list):
+                return None
+            out = []
+            for item in value:
+                if not isinstance(item, dict) or not isinstance(item.get("params"), dict):
+                    continue
+                if not all(k in item for k in ("proto", "server", "port", "secret")):
+                    continue
+                out.append(item)
+            return out
+
+        nodes = usable(data.get("nodes")) or []
+        basic = usable(data.get("basic_nodes"))
+        return {
+            "rid": int(row["run_id"]),
+            "published_at": int(row["published_at"]),
+            "nodes": nodes,
+            "basic_nodes": basic,
+            "basic_run_id": data.get("basic_run_id"),
+        }
+    except Exception:
+        return empty
+
+
+def render_txt_lines(nodes, basic_only=False, cc=None):
+    """纯函数：把快照里的节点渲染成 txt 行，不碰数据库。"""
+    lines = []
+    for n in nodes:
+        p = n["params"] or {}
+        node_cc = (p.get("cc") or "").upper()
+        if cc and node_cc != cc:
+            continue
+        proto = n["proto"]
+        if basic_only and proto not in ("http", "https", "socks4", "socks5"):
+            continue
+        server = n["server"]
+        port = int(n["port"] or 0)
+        secret = n["secret"] or ""
+        name = n.get("name_hint") or ""
+        if proto in ("http", "https", "socks5", "socks4"):
+            user = p.get("username") or ""
+            pwd = p.get("password") or ""
+            auth = "%s:%s@" % (user, pwd) if user else ""
+            lines.append("%s://%s%s:%d" % (proto, auth, server, port))
+        elif proto == "ss":
+            cred = base64.b64encode(
+                ("%s:%s" % (p.get("method") or "aes-256-gcm", secret)).encode()
+            ).decode()
+            suffix = ("#" + urllib.parse.quote(name)) if name else ""
+            lines.append("ss://%s@%s:%d%s" % (cred, server, port, suffix))
+        elif proto == "vmess":
+            vm = {
+                "v": "2", "ps": name, "add": server, "port": str(port),
+                "id": secret, "aid": str(p.get("aid") or 0),
+                "net": p.get("network") or "tcp",
+                "type": "none", "host": p.get("host") or "",
+                "path": p.get("path") or "",
+                "tls": "tls" if (p.get("security") in ("tls", "reality") or p.get("sni")) else "",
+                "sni": p.get("sni") or "",
+            }
+            lines.append("vmess://" + base64.b64encode(
+                json.dumps(vm, ensure_ascii=False).encode()
+            ).decode())
+        elif proto == "vless":
+            q = {}
+            for k in ("security", "type", "path", "host", "sni", "flow"):
+                if p.get(k):
+                    q[k] = p[k]
+            tail = ("?" + urllib.parse.urlencode(q)) if q else ""
+            suffix = ("#" + urllib.parse.quote(name)) if name else ""
+            lines.append("vless://%s@%s:%d%s%s" % (secret, server, port, tail, suffix))
+        elif proto == "trojan":
+            q = {}
+            if p.get("sni"):
+                q["sni"] = p["sni"]
+            tail = ("?" + urllib.parse.urlencode(q)) if q else ""
+            suffix = ("#" + urllib.parse.quote(name)) if name else ""
+            lines.append("trojan://%s@%s:%d%s%s" % (secret, server, port, tail, suffix))
+    return lines
+
+
 def run_pipeline(conn, reason="manual", stop_event=None):
     started = int(time.time() * 1000)
     cur = conn.execute(
@@ -1139,6 +1305,12 @@ def run_pipeline(conn, reason="manual", stop_event=None):
             (done_at, done_at, run_id),
         )
         set_setting(conn, "last_finish_ts", str(done_at))
+        # 订阅快照：只有真正跑完的轮次才发布；0 存活也照实发布空快照。
+        # 发布失败保留上一份，不让一轮汇总异常把订阅打空。
+        try:
+            publish_snapshot(conn, run_id)
+        except Exception as exc:
+            sys.stderr.write("[snapshot] 发布失败，保留上一份快照：%s\n" % exc)
         # 淘汰自动源：只做状态变更，失败也不影响本轮检测结果
         try:
             prune_stale_sources(conn, run_id)
@@ -1621,8 +1793,14 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(data, ensure_ascii=False), "application/json; charset=utf-8", extra)
 
     def _subscription(self, path):
-        nodes = subscription_nodes(self.conn)
-        extra = {"X-Node-Count": str(len(nodes))}
+        snap = load_snapshot(self.conn)
+        nodes = snap["nodes"]
+        extra = {
+            "X-Node-Count": str(len(nodes)),
+            "X-Run-Id": str(snap["rid"]),
+            "X-Snapshot-At": str(snap["published_at"]),
+        }
+        # 诊断头反映实时库状态，仅用于排障，不代表本次订阅 body 的取数轮次。
         # 诊断头：这几个数字让「订阅为空/只有普通代理」能在不登录的情况下定位，
         # 分别为 源数 / 节点库总数 / 最近一轮节点存活数 / 最近一轮节点总数。
         try:
@@ -1697,84 +1875,24 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/all.txt", "/all-basic.txt") or re.match(r"^/[A-Za-z]{2}\.txt$", path):
             basic_only = path == "/all-basic.txt"
             cc = None if path in ("/all.txt", "/all-basic.txt") else path[1:3].upper()
-            # 复用订阅节点集合：普通代理 + 全类型节点都在里面，按地区筛。
-            # 以前这里只读 run_results，导致仪表盘显示香港有 ss/vless 节点，
-            # 但 /HK.txt 却是空的——那些节点写在 node_results 里。
-            nodes = subscription_nodes(self.conn)
-            used_rid = subscription_run_id(self.conn)
-            if basic_only and not any(
-                n["proto"] in ("http", "https", "socks4", "socks5") for n in nodes
-            ):
-                # 这一轮只跑出分享链接节点时，/all-basic.txt 不该空着返回。
-                # 回退到最近一轮「确实有传统代理存活」的数据，跟订阅侧
-                # 「宁可给旧一点的完整结果」是同一套口径。
-                row = self.conn.execute(
-                    "SELECT MAX(r.run_id) rid FROM run_results r "
-                    "JOIN proxies p ON p.id=r.proxy_id "
-                    "JOIN runs s ON s.id=r.run_id "
-                    "WHERE r.alive=1 AND s.phase='done' "
-                    "AND p.proto IN ('http','https','socks4','socks5')"
-                ).fetchone()
-                if row and row["rid"]:
-                    used_rid = int(row["rid"])
-                    nodes = subscription_nodes(self.conn, used_rid)
-            lines = []
-            for n in nodes:
-                p = n["params"] or {}
-                node_cc = (p.get("cc") or "").upper()
-                if cc and node_cc != cc:
-                    continue
-                proto = n["proto"]
-                # /all-basic.txt 只给 http/https/socks4/socks5 四种，一行一个，
-                # 给只认传统代理格式的工具用；/all.txt 仍是全部协议。
-                if basic_only and proto not in ("http", "https", "socks4", "socks5"):
-                    continue
-                server = n["server"]
-                port = int(n["port"] or 0)
-                secret = n["secret"] or ""
-                name = n.get("name_hint") or ""
-                if proto in ("http", "https", "socks5", "socks4"):
-                    user = p.get("username") or ""
-                    pwd = p.get("password") or ""
-                    auth = "%s:%s@" % (user, pwd) if user else ""
-                    lines.append("%s://%s%s:%d" % (proto, auth, server, port))
-                elif proto == "ss":
-                    cred = base64.b64encode(
-                        ("%s:%s" % (p.get("method") or "aes-256-gcm", secret)).encode()
-                    ).decode()
-                    suffix = ("#" + urllib.parse.quote(name)) if name else ""
-                    lines.append("ss://%s@%s:%d%s" % (cred, server, port, suffix))
-                elif proto == "vmess":
-                    vm = {
-                        "v": "2", "ps": name, "add": server, "port": str(port),
-                        "id": secret, "aid": str(p.get("aid") or 0),
-                        "net": p.get("network") or "tcp",
-                        "type": "none", "host": p.get("host") or "",
-                        "path": p.get("path") or "",
-                        "tls": "tls" if (p.get("security") in ("tls", "reality") or p.get("sni")) else "",
-                        "sni": p.get("sni") or "",
-                    }
-                    lines.append("vmess://" + base64.b64encode(
-                        json.dumps(vm, ensure_ascii=False).encode()
-                    ).decode())
-                elif proto == "vless":
-                    q = {}
-                    for k in ("security", "type", "path", "host", "sni", "flow"):
-                        if p.get(k):
-                            q[k] = p[k]
-                    tail = ("?" + urllib.parse.urlencode(q)) if q else ""
-                    suffix = ("#" + urllib.parse.quote(name)) if name else ""
-                    lines.append("vless://%s@%s:%d%s%s" % (secret, server, port, tail, suffix))
-                elif proto == "trojan":
-                    q = {}
-                    if p.get("sni"):
-                        q["sni"] = p["sni"]
-                    tail = ("?" + urllib.parse.urlencode(q)) if q else ""
-                    suffix = ("#" + urllib.parse.quote(name)) if name else ""
-                    lines.append("trojan://%s@%s:%d%s%s" % (secret, server, port, tail, suffix))
-            body = "\n".join(lines)
-            extra = {"X-Node-Count": str(len(lines)), "X-Run-Id": str(used_rid)}
-            return self._send(200, body, "text/plain; charset=utf-8", extra)
+            # 只读取最后一次完整检测发布的快照：检测开始后、完成前，
+            # 客户端拿到的仍是上一轮的完整结果，不会看到半截列表。
+            snap = load_snapshot(self.conn)
+            used_rid = snap["rid"]
+            nodes = snap["nodes"]
+            extra = {
+                "X-Node-Count": "0",
+                "X-Run-Id": str(used_rid),
+                "X-Snapshot-At": str(snap["published_at"]),
+            }
+            if basic_only and snap["basic_nodes"] is not None:
+                nodes = snap["basic_nodes"]
+                used_rid = snap["basic_run_id"] or used_rid
+                extra["X-Run-Id"] = str(used_rid)
+                extra["X-Basic-Run-Id"] = str(used_rid)
+            lines = render_txt_lines(nodes, basic_only=basic_only, cc=cc)
+            extra["X-Node-Count"] = str(len(lines))
+            return self._send(200, "\n".join(lines), "text/plain; charset=utf-8", extra)
 
         if path in ("/sub/v2ray", "/sub/v2rayn", "/sub/clash", "/sub/singbox"):
             return self._subscription(path)

@@ -218,7 +218,12 @@ APP_BODY = r"""
         <button id="copyV2raySub">复制V2rayn订阅链接</button>
         <button id="copySingboxSub">复制singbox订阅链接</button>
         <button id="copyClashSub">复制clash订阅链接</button>
-        <span class="muted" style="font-size:12px">订阅公开可导入，节点名按地区生成</span>
+        <span class="muted" style="font-size:12px">点按钮会打开订阅内容并复制链接；也可用下面的地址直接导入客户端</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;margin:8px 0 10px;font-size:12px">
+        <div>V2rayN　<a href="/sub/v2ray" target="_blank" rel="noopener">/sub/v2ray</a></div>
+        <div>sing-box <a href="/sub/singbox" target="_blank" rel="noopener">/sub/singbox</a></div>
+        <div>Clash　　<a href="/sub/clash" target="_blank" rel="noopener">/sub/clash</a></div>
       </div>
       <div class="tbl-wrap">
         <table>
@@ -563,9 +568,13 @@ el('proto').onchange=function(){S.page=1;loadProxies();};
 el('country').onchange=function(){S.country=el('country').value;S.region='';S.page=1;loadRegions().then(loadProxies);};
 el('region').onchange=function(){S.region=el('region').value;S.page=1;loadProxies();};
 el('exportBtn').onclick=function(){window.open('/all.txt','_blank');};
-el('copyV2raySub').onclick=function(){copyText(location.origin+'/sub/v2ray','已复制V2rayn订阅链接');};
-el('copySingboxSub').onclick=function(){copyText(location.origin+'/sub/singbox','已复制singbox订阅链接');};
-el('copyClashSub').onclick=function(){copyText(location.origin+'/sub/clash','已复制clash订阅链接');};
+function openAndCopySub(path,msg){
+  window.open(location.origin+path,'_blank');
+  copyText(location.origin+path,msg+'（已打开内容）');
+}
+el('copyV2raySub').onclick=function(){openAndCopySub('/sub/v2ray','已复制V2rayn订阅链接');};
+el('copySingboxSub').onclick=function(){openAndCopySub('/sub/singbox','已复制singbox订阅链接');};
+el('copyClashSub').onclick=function(){openAndCopySub('/sub/clash','已复制clash订阅链接');};
 el('srcAdd').onclick=function(){
   var u=el('srcUrl').value.trim();if(!u)return;
   api('/api/sources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u})})

@@ -32,11 +32,12 @@ from nodes import (
 )
 from cores import core_status, ensure_cores, probe_nodes, validate_singbox
 import urllib.request
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.1.8"
+VERSION = "2.1.9"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -700,7 +701,9 @@ def subscription_nodes(conn):
         if key in seen:
             return
         seen.add(key)
-        place_cc = country or cc or params.get("cc") or ""
+        # cc 必须是两字母国家代码（地区 txt 按 /HK.txt 这类代码过滤，
+        # 节点名也靠它显示国旗）；country 是中文名，不能塞进 cc。
+        place_cc = cc or params.get("cc") or country or ""
         place_region = region or params.get("region") or ""
         place_city = city or params.get("city") or ""
         p = dict(params or {})
@@ -1276,23 +1279,63 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/all.txt" or re.match(r"^/[A-Za-z]{2}\.txt$", path):
             cc = None if path == "/all.txt" else path[1:3].upper()
-            rid = current_run_id(self.conn, prefer_active=False)
+            # 复用订阅节点集合：普通代理 + 全类型节点都在里面，按地区筛。
+            # 以前这里只读 run_results，导致仪表盘显示香港有 ss/vless 节点，
+            # 但 /HK.txt 却是空的——那些节点写在 node_results 里。
+            nodes = subscription_nodes(self.conn)
             lines = []
-            if rid:
-                sql = (
-                    "SELECT p.proto, p.host, p.port, p.username, p.password FROM run_results r "
-                    "JOIN proxies p ON p.id=r.proxy_id LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
-                    "WHERE r.run_id=? AND r.alive=1"
-                )
-                params = [rid]
-                if cc:
-                    sql += " AND g.country_code=?"
-                    params.append(cc)
-                sql += " ORDER BY r.latency_ms ASC LIMIT 5000"
-                for row in self.conn.execute(sql, params):
-                    auth = "%s:%s@" % (row["username"], row["password"]) if row["username"] else ""
-                    lines.append("%s://%s%s:%d" % (row["proto"], auth, row["host"], row["port"]))
-            return self._send(200, "\n".join(lines), "text/plain; charset=utf-8")
+            for n in nodes:
+                p = n["params"] or {}
+                node_cc = (p.get("cc") or "").upper()
+                if cc and node_cc != cc:
+                    continue
+                proto = n["proto"]
+                server = n["server"]
+                port = int(n["port"] or 0)
+                secret = n["secret"] or ""
+                name = n.get("name_hint") or ""
+                if proto in ("http", "https", "socks5", "socks4"):
+                    user = p.get("username") or ""
+                    pwd = p.get("password") or ""
+                    auth = "%s:%s@" % (user, pwd) if user else ""
+                    lines.append("%s://%s%s:%d" % (proto, auth, server, port))
+                elif proto == "ss":
+                    cred = base64.b64encode(
+                        ("%s:%s" % (p.get("method") or "aes-256-gcm", secret)).encode()
+                    ).decode()
+                    suffix = ("#" + urllib.parse.quote(name)) if name else ""
+                    lines.append("ss://%s@%s:%d%s" % (cred, server, port, suffix))
+                elif proto == "vmess":
+                    vm = {
+                        "v": "2", "ps": name, "add": server, "port": str(port),
+                        "id": secret, "aid": str(p.get("aid") or 0),
+                        "net": p.get("network") or "tcp",
+                        "type": "none", "host": p.get("host") or "",
+                        "path": p.get("path") or "",
+                        "tls": "tls" if (p.get("security") in ("tls", "reality") or p.get("sni")) else "",
+                        "sni": p.get("sni") or "",
+                    }
+                    lines.append("vmess://" + base64.b64encode(
+                        json.dumps(vm, ensure_ascii=False).encode()
+                    ).decode())
+                elif proto == "vless":
+                    q = {}
+                    for k in ("security", "type", "path", "host", "sni", "flow"):
+                        if p.get(k):
+                            q[k] = p[k]
+                    tail = ("?" + urllib.parse.urlencode(q)) if q else ""
+                    suffix = ("#" + urllib.parse.quote(name)) if name else ""
+                    lines.append("vless://%s@%s:%d%s%s" % (secret, server, port, tail, suffix))
+                elif proto == "trojan":
+                    q = {}
+                    if p.get("sni"):
+                        q["sni"] = p["sni"]
+                    tail = ("?" + urllib.parse.urlencode(q)) if q else ""
+                    suffix = ("#" + urllib.parse.quote(name)) if name else ""
+                    lines.append("trojan://%s@%s:%d%s%s" % (secret, server, port, tail, suffix))
+            body = "\n".join(lines)
+            extra = {"X-Node-Count": str(len(lines))}
+            return self._send(200, body, "text/plain; charset=utf-8", extra)
 
         if path in ("/sub/v2ray", "/sub/v2rayn", "/sub/clash", "/sub/singbox"):
             return self._subscription(path)

@@ -45,6 +45,7 @@ a:hover{text-decoration:underline}
     <div><span class="k">账号</span><b>admin</b></div>
     <div><span class="k">密码</span><b>admin123</b>（建议登录后立刻改）</div>
     <div><span class="k">仓库</span><a href="https://github.com/w243420707/cf-proxy-radar">cf-proxy-radar</a></div>
+    <div><span class="k">本次验证</span><b>v2.2.7 · 停止按钮</b></div>
   </div>
 
   <div class="step">
@@ -78,6 +79,16 @@ a:hover{text-decoration:underline}
   <div class="step">
     <div class="n">4</div>
     <div>
+      <h3>检测中可以一键停止</h3>
+      <p>点「立即检测」，等状态变成「进行中」后，再点旁边的红色「停止」。</p>
+      <div class="exp">按钮立刻变成「停止中」；当前批次跑完后回到「空闲」，状态行显示「上一轮中断：用户手动停止」；再点「立即检测」可以重新开始。</div>
+      <div class="exp warn">不是强制杀进程：正在跑的一批会先结束。默认 80 并发、单条 1.5 秒，通常几秒到几十秒。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">5</div>
+    <div>
       <h3>地区卡片出现真实数据</h3>
       <p>check 开始几分钟后，「按地区分布」会出现带国旗的卡片，数字为该地区可用条数；点卡片即按地区筛选。</p>
       <div class="exp">卡片上的协议构成（如 socks5 12 · http 3）应与下方表格筛选结果一致。</div>
@@ -85,7 +96,7 @@ a:hover{text-decoration:underline}
   </div>
 
   <div class="step">
-    <div class="n">5</div>
+    <div class="n">6</div>
     <div>
       <h3>抽样复验 3 条代理</h3>
       <p>在表格里挑延迟最低的 3 条，点「复制」，用本地客户端或在线工具实测。</p>
@@ -94,7 +105,7 @@ a:hover{text-decoration:underline}
   </div>
 
   <div class="step">
-    <div class="n">6</div>
+    <div class="n">7</div>
     <div>
       <h3>改密码后旧会话立刻失效</h3>
       <p>设置 → 修改密码，填原密码 + 新密码（≥8 位）。然后在另一个浏览器窗口刷新。</p>
@@ -103,7 +114,7 @@ a:hover{text-decoration:underline}
   </div>
 
   <div class="step">
-    <div class="n">7</div>
+    <div class="n">8</div>
     <div>
       <h3>中断可续跑</h3>
       <p>跑到一半时，什么都不用做，等下一分钟。</p>
@@ -112,7 +123,7 @@ a:hover{text-decoration:underline}
   </div>
 
   <div class="step">
-    <div class="n">8</div>
+    <div class="n">9</div>
     <div>
       <h3>明暗两套主题 + 窄屏</h3>
       <p>点右上角「明/暗」切换；把窗口拉窄到手机宽度。</p>
@@ -121,7 +132,7 @@ a:hover{text-decoration:underline}
   </div>
 
   <div class="step">
-    <div class="n">9</div>
+    <div class="n">10</div>
     <div>
       <h3>按间隔自动运行</h3>
       <p>设置页把「运行间隔（分钟）」改成 <code>2</code> 并保存（默认 1440 分钟、最小 1、无上限；从上轮真正跑完开始计时，中途重启不算跑完，升级后先跑一轮）。cron 仍是 <code>* * * * *</code>（每分钟一个 tick，由代码判断是否到点）。</p>

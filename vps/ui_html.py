@@ -21,6 +21,8 @@ button,input,select{font-family:inherit;font-size:13px;color:var(--text)}
 button{cursor:pointer;border:1px solid var(--border);background:var(--surface-2);border-radius:8px;padding:7px 12px;transition:border-color .15s,background .15s}
 button:hover{border-color:var(--accent)}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:500}
+button.stop{border-color:var(--bad);color:var(--bad);font-weight:500}
+button.stop:not(:disabled):hover{background:color-mix(in srgb,var(--bad) 14%,transparent)}
 button.ghost{background:transparent}
 button:disabled{opacity:.45;cursor:not-allowed}
 input,select,textarea{background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:7px 10px;outline:none}
@@ -193,6 +195,7 @@ APP_BODY = r"""
           <div class="track"><div class="fill" id="runFill"></div></div>
         </div>
         <button class="primary" id="runBtn">立即检测</button>
+        <button class="stop" id="stopBtn" disabled>停止</button>
         <button id="refreshBtn">刷新</button>
       </div>
       <div class="kpis">
@@ -396,13 +399,17 @@ function loadState(){
     var a=d.active;
     var wasActive=!!S.active;
     S.active=a||null;
+    var stopping=!!d.stopping;
+    el('runBtn').disabled=!!a;
+    el('stopBtn').disabled=!a||stopping;
+    el('stopBtn').textContent=stopping?'停止中':'停止';
     var alive=0,total=0;
     (S.summary||[]).forEach(function(r){if(r.alive)alive+=r.cnt;total+=r.cnt;});
     if(a){
-      el('phaseText').textContent=a.phase;el('phasePill').classList.add('run');
+      el('phaseText').textContent=stopping?'停止中':a.phase;el('phasePill').classList.add('run');
       var pct=a.total?Math.min(100,Math.round(a.checked/a.total*100)):0;
       el('runFill').style.width=pct+'%';el('runPct').textContent=pct+'%';
-      el('runLine').textContent='进行中 · '+a.phase+' · 已测 '+a.checked+' / '+(a.total||'?')+' · 存活 '+a.alive;
+      el('runLine').textContent=(stopping?'正在停止 · ':'进行中 · ')+a.phase+' · 已测 '+a.checked+' / '+(a.total||'?')+' · 存活 '+a.alive;
       el('kAlive').textContent=a.alive;el('kChecked').textContent=a.checked;
     }else{
       el('phaseText').textContent='空闲';el('phasePill').classList.remove('run');
@@ -568,6 +575,24 @@ Array.prototype.forEach.call(document.querySelectorAll('.seg button'),function(b
   };
 });
 el('runBtn').onclick=function(){api('/api/run-now',{method:'POST'}).then(function(d){toast(d.message||'已排队');loadState();});};
+function waitStop(){
+  var n=0;
+  function tick(){
+    loadState().then(function(){
+      if(!S.active){toast('已停止');return;}
+      if(++n<30)setTimeout(tick,1000);
+      else toast('仍在收尾，请稍后刷新');
+    }).catch(function(){toast('状态刷新失败，请手动刷新');});
+  }
+  setTimeout(tick,1000);
+}
+el('stopBtn').onclick=function(){
+  var b=el('stopBtn');b.disabled=true;b.textContent='停止中';
+  api('/api/stop',{method:'POST'}).then(function(d){
+    toast(d.message||'已请求停止');
+    if(d.ok===false)loadState();else waitStop();
+  }).catch(function(){toast('停止请求失败');loadState();});
+};
 el('refreshBtn').onclick=function(){loadState().then(function(){if(S.view==='proxies')loadRegions().then(loadProxies);});};
 el('prev').onclick=function(){if(S.page>1){S.page--;loadProxies();}};
 el('next').onclick=function(){S.page++;loadProxies();};

@@ -37,7 +37,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.2.6"
+VERSION = "2.2.7"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -61,7 +61,12 @@ DEFAULT_SOURCE = "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/prox
 
 DB_LOCK = threading.Lock()
 RUN_LOCK = threading.Lock()
-RUNNING = {"thread": None}
+RUNNING = {"thread": None, "stop": None}
+
+
+class RunStopped(Exception):
+    """用户手动停止：复用现有 error 收尾路径，不另建一套状态。"""
+    pass
 
 
 # ---------------------------------------------------------------- 数据库
@@ -757,7 +762,7 @@ def subscription_nodes(conn, rid=None):
     return nodes
 
 
-def run_pipeline(conn, reason="manual"):
+def run_pipeline(conn, reason="manual", stop_event=None):
     started = int(time.time() * 1000)
     cur = conn.execute(
         "INSERT INTO runs (started_at, phase, note, updated_at) VALUES (?, 'ingest', ?, ?)",
@@ -767,7 +772,12 @@ def run_pipeline(conn, reason="manual"):
     run_id = cur.lastrowid
     timeout = float(get_setting(conn, "timeout_ms", str(DEF_TIMEOUT_MS))) / 1000.0
 
+    def ensure_active():
+        if stop_event is not None and stop_event.is_set():
+            raise RunStopped("用户手动停止")
+
     try:
+        ensure_active()
         # --- ingest：所有源拉一次，再按内容自动判定是普通列表还是订阅
         sources = [dict(r) for r in conn.execute(
             "SELECT id, url FROM sources WHERE enabled = 1 ORDER BY id")]
@@ -784,6 +794,7 @@ def run_pipeline(conn, reason="manual"):
         if sources:
             with ThreadPoolExecutor(max_workers=min(8, len(sources))) as ex:
                 fetched = list(ex.map(fetch, sources))
+        ensure_active()
 
         now = int(time.time() * 1000)
         unique = {}
@@ -799,6 +810,7 @@ def run_pipeline(conn, reason="manual"):
                 if item:
                     unique[(item["proto"], item["host"], item["port"], item["username"])] = item
         conn.commit()
+        ensure_active()
         if unique:
             conn.executemany(
                 "INSERT INTO proxies (proto, host, port, username, password, first_seen, last_seen) "
@@ -810,6 +822,7 @@ def run_pipeline(conn, reason="manual"):
                 ],
             )
             conn.commit()
+        ensure_active()
 
         # --- 订阅源：全类型节点解析入库
         seen = {}
@@ -840,6 +853,7 @@ def run_pipeline(conn, reason="manual"):
                  for fp, (sid, n) in seen.items()],
             )
             conn.commit()
+        ensure_active()
 
         node_items = []
         if seen:
@@ -855,6 +869,7 @@ def run_pipeline(conn, reason="manual"):
                 node = dict(row)
                 node["params"] = params
                 node_items.append(node)
+        ensure_active()
 
         all_rows = conn.execute(
             "SELECT id, proto, host, port, username, password, fail_streak FROM proxies WHERE last_seen >= ? ORDER BY id",
@@ -873,6 +888,7 @@ def run_pipeline(conn, reason="manual"):
         workers = max(5, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))
         pending_geo, last_geo_at = [], 0.0
         for i in range(0, len(rows), batch_size):
+            ensure_active()
             batch = [dict(r) for r in rows[i : i + batch_size]]
             results = check_proxies_batch(batch, timeout, workers=workers)
 
@@ -901,6 +917,7 @@ def run_pipeline(conn, reason="manual"):
                 "UPDATE runs SET checked=?, alive=?, updated_at=? WHERE id=?", (checked, alive, now, run_id)
             )
             conn.commit()
+            ensure_active()
 
             # 边测边解析归属地：累积本批存活 IP，最多每 3 秒查一次（ip-api 免费限 45 次/分钟，
             # 批次跑得快时不能每批都发请求），命中 ip_geo 缓存的不会发网络请求。
@@ -918,6 +935,7 @@ def run_pipeline(conn, reason="manual"):
                         sys.stderr.write("[geo] 增量解析 %d 个 IP 失败：%s\n" % (len(batch_ips), exc))
         # --- 全类型节点：mihomo 批量测活，结果写进 node_results
         if node_items:
+            ensure_active()
             try:
                 node_workers = max(20, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))
                 probe_results = probe_nodes(node_items, timeout=timeout, workers=node_workers)
@@ -928,6 +946,7 @@ def run_pipeline(conn, reason="manual"):
                      "error": ("测活异常：%s" % exc)[:200]}
                     for _ in node_items
                 ]
+            ensure_active()
             node_now = int(time.time() * 1000)
             out = []
             for i, node in enumerate(node_items):
@@ -949,6 +968,7 @@ def run_pipeline(conn, reason="manual"):
                 (checked, alive, node_now, run_id),
             )
             conn.commit()
+            ensure_active()
 
         conn.execute(
             "UPDATE runs SET checked=?, alive=?, phase='geo', updated_at=? WHERE id=?",
@@ -965,6 +985,7 @@ def run_pipeline(conn, reason="manual"):
                 (run_id, run_id),
             )
         ]
+        ensure_active()
         geo_lookup(ips, conn)
         conn.execute(
             "UPDATE runs SET phase='finalize', updated_at=? WHERE id=?", (int(time.time() * 1000), run_id)
@@ -972,6 +993,7 @@ def run_pipeline(conn, reason="manual"):
         conn.commit()
 
         # --- finalize
+        ensure_active()
         try:
             write_summary(conn, run_id)
         except Exception as exc:
@@ -1134,10 +1156,16 @@ def start_run_async(conn, reason="manual"):
     if not RUN_LOCK.acquire(blocking=False):
         return False
 
+    stop_event = threading.Event()
+    RUNNING["stop"] = stop_event
+
     def worker():
         try:
-            run_pipeline(conn, reason)
+            run_pipeline(conn, reason, stop_event)
         finally:
+            if RUNNING.get("stop") is stop_event:
+                RUNNING["stop"] = None
+            RUNNING["thread"] = None
             RUN_LOCK.release()
 
     RUNNING["thread"] = threading.Thread(target=worker, daemon=True)
@@ -1419,6 +1447,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(
                 {
                     "active": dict(active) if active else None,
+                    "stopping": bool(RUNNING.get("stop") and RUNNING["stop"].is_set()),
                     "last": dict(last) if last else None,
                     "lastError": dict(last_error) if last_error else None,
                     "runId": rid,
@@ -1546,6 +1575,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/run-now":
             ok = start_run_async(self.conn, "manual")
             return self._json({"ok": ok, "message": "已开始检测" if ok else "已有任务在跑"})
+
+        if path == "/api/stop":
+            ev = RUNNING.get("stop")
+            if ev is None or not RUN_LOCK.locked():
+                return self._json({"ok": False, "message": "当前没有检测任务"})
+            if ev.is_set():
+                return self._json({"ok": True, "message": "正在停止"})
+            ev.set()
+            return self._json({"ok": True, "message": "已请求停止，当前批次结束后生效"})
 
         if path == "/api/sources":
             body = self._body()

@@ -74,6 +74,33 @@ copy_files() {
   install -m 644 "$here/cores.py" "$APP_DIR/cores.py"
 }
 
+validate_deployed_code() {
+  if ! python3 -m py_compile \
+      "$APP_DIR/proxypool.py" "$APP_DIR/ui_html.py" \
+      "$APP_DIR/nodes.py" "$APP_DIR/cores.py"; then
+    err "代码自检失败，服务不会重启"
+    return 1
+  fi
+  if ! python3 - "$APP_DIR" <<'PY'
+import os, sys
+app = sys.argv[1]
+sys.path.insert(0, app)
+import nodes, cores, proxypool
+print("Python 导入自检通过：Proxy Pool Radar v%s" % proxypool.VERSION)
+PY
+  then
+    err "模块导入失败，服务不会重启"
+    return 1
+  fi
+}
+
+show_service_failure() {
+  err "服务启动失败，下面是实际错误日志："
+  systemctl status "$APP_NAME" --no-pager -l 2>&1 || true
+  say "最近 80 条日志："
+  journalctl -u "$APP_NAME" -n 80 --no-pager -o cat 2>&1 || true
+}
+
 deployed_version() {
   grep -m1 '^VERSION = ' "${APP_DIR}/proxypool.py" 2>/dev/null | cut -d'"' -f2
 }
@@ -216,15 +243,22 @@ do_update() {
   local before
   before="$(deployed_version)"
   copy_files
+  if ! validate_deployed_code; then
+    exit 1
+  fi
   setup_logrotate
-  systemctl restart "$APP_NAME"
+  if ! systemctl restart "$APP_NAME"; then
+    show_service_failure
+    exit 1
+  fi
   sleep 2
   if systemctl is-active --quiet "$APP_NAME"; then
     say "版本：${before:-无} → ${C_OK}$(deployed_version)${C_RESET}"
     ok "已更新并重启（数据保留）"
     say "${C_DIM}打开设置页，最底部应显示对应版本号；对不上说明没更新成功${C_RESET}"
   else
-    err "重启失败：journalctl -u ${APP_NAME} -n 50 --no-pager"
+    show_service_failure
+    exit 1
   fi
 }
 

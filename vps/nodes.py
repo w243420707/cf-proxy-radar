@@ -1,5 +1,7 @@
 # nodes.py ── 订阅解析、规范化、指纹、三种格式导出
 
+from __future__ import annotations
+
 # 统一内部结构
 Node = dict  # {proto, server, port, secret, params:{...}, name_hint}
 

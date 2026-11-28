@@ -276,13 +276,13 @@ APP_BODY = r"""
         <div id="prunedList" style="margin-top:10px"></div>
       </div>
       <div class="panel hide" id="tab-params">
-        <div class="row"><span class="lab">单条超时 (ms)</span><input id="timeoutMs" type="number" min="500" max="10000" step="500" style="width:110px"><button id="saveTimeout">保存</button></div>
-        <div class="row"><span class="lab">并发数</span><input id="checkWorkers" type="number" min="5" max="200" step="5" style="width:110px"><button id="saveWorkers">保存</button><span class="muted" style="font-size:12px">同时探测的代理数，越大越快但更耗资源</span></div>
-        <div class="row"><span class="lab">运行间隔（分钟）</span><input id="runIntervalMin" type="number" min="1" step="1" style="width:110px"><button id="saveInterval">保存</button><span class="muted" style="font-size:12px">从上轮跑完开始计时，最小 1 分钟</span></div>
+        <div class="row"><span class="lab">单条超时 (ms)</span><input id="timeoutMs" type="number" min="500" max="10000" step="500" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="saveTimeout">保存</button></div>
+        <div class="row"><span class="lab">并发数</span><input id="checkWorkers" type="number" min="5" max="200" step="5" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="saveWorkers">保存</button><span class="muted" style="font-size:12px">同时探测的代理数，越大越快但更耗资源</span></div>
+        <div class="row"><span class="lab">运行间隔（分钟）</span><input id="runIntervalMin" type="number" min="1" step="1" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="saveInterval">保存</button><span class="muted" style="font-size:12px">从上轮跑完开始计时，最小 1 分钟</span></div>
         <div class="row" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border)"><span class="lab">GitHub 自动搜集</span><select id="discoverEnabled"><option value="1">开启</option><option value="0">关闭</option></select><button id="saveDiscoverEnabled">保存</button></div>
-        <div class="row"><span class="lab">搜集时刻</span><input id="discoverTime" type="time" style="width:110px"><button id="saveDiscoverTime">保存</button><span class="muted" style="font-size:12px">本地时区，24 小时制，每天到点搜一次</span></div>
-        <div class="row"><span class="lab">每日新增上限</span><input id="discoverDailyCap" type="number" min="1" max="50" step="1" style="width:110px"><button id="saveDiscoverCap">保存</button><span class="muted" style="font-size:12px">防止一次搜到太多低质量源拖慢检测</span></div>
-        <div class="row"><span class="lab">淘汰天数</span><input id="discoverStaleDays" type="number" min="1" max="60" step="1" style="width:110px"><button id="saveDiscoverStale">保存</button><span class="muted" style="font-size:12px">自动源连续这么多天没有可用节点就淘汰</span></div>
+        <div class="row"><span class="lab">搜集时刻</span><input id="discoverTime" type="time" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="saveDiscoverTime">保存</button><span class="muted" style="font-size:12px">本地时区，24 小时制，每天到点搜一次</span></div>
+        <div class="row"><span class="lab">每日新增上限</span><input id="discoverDailyCap" type="number" min="1" max="50" step="1" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="saveDiscoverCap">保存</button><span class="muted" style="font-size:12px">防止一次搜到太多低质量源拖慢检测</span></div>
+        <div class="row"><span class="lab">淘汰天数</span><input id="discoverStaleDays" type="number" min="1" max="60" step="1" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="saveDiscoverStale">保存</button><span class="muted" style="font-size:12px">自动源连续这么多天没有可用节点就淘汰</span></div>
         <div class="row" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
           <span class="lab" style="align-self:flex-start">搜集关键词</span>
           <textarea id="discoverQueries" name="ppr_discover_queries" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" rows="7" maxlength="4096" placeholder="一行一个，留空恢复默认（15 组）" style="flex:1;min-width:260px;resize:vertical"></textarea>
@@ -300,8 +300,8 @@ APP_BODY = r"""
         </div>
         <div class="muted" style="font-size:12px;margin-top:4px">用 OpenAI 兼容接口把英文省/市翻成中文（如 <code>/v1/chat/completions</code>）。填了才会翻译，留空则保持英文；同一个地名只翻一次，结果缓存在本地。密钥只写不读，页面上不会回显。</div>
         <div class="row" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border)">
-          <input id="oldPw" type="password" placeholder="原密码" style="width:140px">
-          <input id="newPw" type="password" placeholder="新密码（≥8 位）" style="width:170px">
+          <input id="oldPw" type="password" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" placeholder="原密码" style="width:140px">
+          <input id="newPw" type="password" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" placeholder="新密码（≥8 位）" style="width:170px">
           <button id="savePw">修改密码</button>
         </div>
       </div>
@@ -316,6 +316,26 @@ APP_BODY = r"""
 APP_JS = r"""
 var S={runId:0,page:1,size:50,country:'',region:'',total:0,summary:[],view:'dashboard',active:null};
 function el(id){return document.getElementById(id);}
+// 除登录框外，所有输入框一律禁掉浏览器 / 密码管理器的自动填充。
+// autocomplete="off" 大多数浏览器不认，new-password 才真正不填；再补
+// data-lpignore（LastPass）、data-form-type（1Password/Dashlane）和随机 name。
+(function hardenInputs(){
+  var skip={u:1,p:1};  // 登录页的用户名和密码保留自动填充
+  var nodes=document.querySelectorAll('input,textarea');
+  for(var i=0;i<nodes.length;i++){
+    var e=nodes[i];
+    if(skip[e.id])continue;
+    e.setAttribute('autocomplete','new-password');
+    e.setAttribute('autocapitalize','off');
+    e.setAttribute('autocorrect','off');
+    e.setAttribute('spellcheck','false');
+    e.setAttribute('data-lpignore','true');
+    e.setAttribute('data-form-type','other');
+    if(!e.getAttribute('name')||/pass|user|name|email|search|url/i.test(e.getAttribute('name'))){
+      e.setAttribute('name','ppr_f_'+i);
+    }
+  }
+})();
 function api(p,o){
   return fetch(p,Object.assign({credentials:'include'},o||{})).then(function(r){
     if(r.status===401){location.href='/login';throw new Error('401');}

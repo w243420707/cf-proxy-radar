@@ -669,6 +669,24 @@ def export_v2ray(nodes):
             tail = "?" + urlencode(q) if q else ""
             out.append("tuic://%s@%s:%d%s#%s" % (
                 user, server, port, tail, quote(name, safe="")))
+        elif proto in ("http", "https", "socks5", "socks4", "socks4a"):
+            scheme = "http" if proto == "https" else proto
+            user = p.get("username") or secret
+            password = p.get("password") or ""
+            auth = ""
+            if user:
+                auth = quote(str(user), safe="")
+                if password:
+                    auth += ":" + quote(str(password), safe="")
+                auth += "@"
+            q = {}
+            if proto == "https" or p.get("security") == "tls":
+                q["security"] = "tls"
+            if p.get("sni"):
+                q["sni"] = p["sni"]
+            tail = "?" + urlencode(q) if q else ""
+            out.append("%s://%s%s:%d%s#%s" % (
+                scheme, auth, server, port, tail, quote(name, safe="")))
         else:
             out.append("#%s:%s:%d%s" % (proto, server, port, (" " + name) if name else ""))
     return "\n".join(out)
@@ -687,6 +705,9 @@ def export_clash(nodes):
         name = _name_of(n)
         names.append(name)
         typ = (n.get("proto") or "").lower()
+        is_https = typ == "https"
+        if is_https:
+            typ = "http"
         server = n.get("server", "")
         port = int(n.get("port") or 0)
         lines.append("  - name: " + _yaml_str(name))
@@ -730,7 +751,7 @@ def export_clash(nodes):
                 ws.append("Host: " + _yaml_str(p["host"]))
             if ws:
                 lines.append("    ws-opts: {" + ", ".join(ws) + "}")
-        if p.get("security") in ("tls", "reality") or p.get("sni"):
+        if is_https or p.get("security") in ("tls", "reality") or p.get("sni"):
             lines.append("    tls: true")
             if p.get("sni"):
                 lines.append("    servername: " + _yaml_str(p["sni"]))
@@ -763,7 +784,8 @@ def export_singbox(nodes):
     type_map = {
         "vmess": "vmess", "vless": "vless", "trojan": "trojan",
         "ss": "shadowsocks", "hysteria2": "hysteria2", "hy2": "hysteria2",
-        "tuic": "tuic", "anytls": "anytls", "socks5": "socks5", "http": "http",
+        "tuic": "tuic", "anytls": "anytls", "socks5": "socks5",
+        "http": "http", "https": "http",
     }
     for n in nodes:
         p = n.get("params") or {}

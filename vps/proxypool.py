@@ -36,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.1.1"
+VERSION = "2.1.2"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -641,55 +641,97 @@ def current_run_id(conn, prefer_active=True):
 
 
 def subscription_run_id(conn):
-    """订阅优先用最近一轮「确实有存活节点」的结果，避免空订阅覆盖上一轮。"""
+    """订阅取最近一轮「确实有存活结果」的数据；普通代理和订阅节点都能算。"""
     row = conn.execute(
-        "SELECT run_id FROM node_results WHERE alive=1 GROUP BY run_id ORDER BY run_id DESC LIMIT 1"
+        "SELECT MAX(rid) AS rid FROM ("
+        "SELECT r.run_id AS rid FROM run_results r JOIN runs s ON s.id=r.run_id "
+        "WHERE r.alive=1 AND s.phase='done' "
+        "UNION ALL "
+        "SELECT n.run_id AS rid FROM node_results n JOIN runs s ON s.id=n.run_id "
+        "WHERE n.alive=1 AND s.phase='done'"
+        ")"
     ).fetchone()
-    if row and row["run_id"]:
-        return row["run_id"]
+    if row and row["rid"]:
+        return row["rid"]
+    row = conn.execute(
+        "SELECT MAX(rid) AS rid FROM ("
+        "SELECT run_id AS rid FROM run_results WHERE alive=1 "
+        "UNION ALL SELECT run_id AS rid FROM node_results WHERE alive=1)"
+    ).fetchone()
+    if row and row["rid"]:
+        return row["rid"]
     return current_run_id(conn, prefer_active=False)
 
 
 def subscription_nodes(conn):
-    """把本轮存活的全类型节点转换成导出所需的内部结构。"""
+    """把本轮存活的普通代理 + 全类型节点合并成导出所需的内部结构。"""
     rid = subscription_run_id(conn)
     if not rid:
         return []
-    rows = conn.execute(
+    nodes = []
+    counters = {}
+    seen = set()
+
+    def add(proto, server, port, secret, params, country, cc, region, city):
+        proto = str(proto or "").lower()
+        if proto == "https":
+            proto = "http"
+            params.setdefault("security", "tls")
+            params.setdefault("sni", server)
+        if not proto or not server or not int(port or 0):
+            return
+        key = (proto, server, int(port), secret or "",
+               params.get("username") or "", params.get("password") or "")
+        if key in seen:
+            return
+        seen.add(key)
+        place_cc = country or cc or params.get("cc") or ""
+        place_region = region or params.get("region") or ""
+        place_city = city or params.get("city") or ""
+        p = dict(params or {})
+        p["cc"] = place_cc
+        p["region"] = place_region
+        p["city"] = place_city
+        seq_key = (place_cc, place_region, place_city, proto)
+        counters[seq_key] = counters.get(seq_key, 0) + 1
+        name = node_display_name({"proto": proto, "params": p}, counters[seq_key])
+        p["ps"] = name
+        nodes.append({
+            "proto": proto, "server": server, "port": int(port),
+            "secret": secret or "", "params": p, "name_hint": name,
+        })
+
+    # 1) 订阅源解析出来的全类型节点
+    for row in conn.execute(
         "SELECT n.proto, n.server, n.port, n.secret, n.params, "
         "g.country, g.country_code, g.region, g.city "
         "FROM node_results r JOIN nodes n ON n.id=r.node_id "
         "LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
-        "WHERE r.run_id=? AND r.alive=1 "
-        "ORDER BY r.latency_ms ASC",
+        "WHERE r.run_id=? AND r.alive=1 ORDER BY r.latency_ms ASC",
         (rid,),
-    ).fetchall()
-    nodes = []
-    counters = {}
-    for row in rows:
+    ).fetchall():
         try:
             params = json.loads(row["params"] or "{}")
         except Exception:
             params = {}
-        cc = row["country_code"] or row["country"] or params.get("cc") or ""
-        region = row["region"] or params.get("region") or ""
-        city = row["city"] or params.get("city") or ""
-        proto = row["proto"] or ""
-        key = (cc, region, city, proto)
-        counters[key] = counters.get(key, 0) + 1
-        params["cc"] = cc
-        params["region"] = region
-        params["city"] = city
-        name = node_display_name({"proto": proto, "params": params}, counters[key])
-        params["ps"] = name
-        nodes.append({
-            "proto": proto,
-            "server": row["server"],
-            "port": int(row["port"] or 0),
-            "secret": row["secret"] or "",
-            "params": params,
-            "name_hint": name,
-        })
+        add(row["proto"], row["server"], row["port"], row["secret"], params,
+            row["country"], row["country_code"], row["region"], row["city"])
+
+    # 2) 普通 ip:port 代理：这是 /all.txt 里那 873 条，之前订阅没带上
+    for row in conn.execute(
+        "SELECT p.proto, p.host, p.port, p.username, p.password, "
+        "g.country, g.country_code, g.region, g.city "
+        "FROM run_results r JOIN proxies p ON p.id=r.proxy_id "
+        "LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
+        "WHERE r.run_id=? AND r.alive=1 ORDER BY r.latency_ms ASC",
+        (rid,),
+    ).fetchall():
+        username = row["username"] or ""
+        password = row["password"] or ""
+        add(row["proto"], row["host"], row["port"], username,
+            {"username": username, "password": password},
+            row["country"], row["country_code"], row["region"], row["city"])
+
     return nodes
 
 

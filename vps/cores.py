@@ -20,7 +20,7 @@ RUN_DIR = os.path.join(BASE_DIR, "run")
 PID_FILE = os.path.join(RUN_DIR, "mihomo.pid")
 PORT_BASE = 39000
 PORT_SPAN = 100
-MAX_BATCH = 100
+MAX_BATCH = 16
 ACTIVE_PROC = None
 ACTIVE_LOCK = threading.Lock()
 
@@ -461,6 +461,8 @@ def _probe_chunk(chunk, results, offset, timeout, workers, mihomo, pp, depth=0,
             # 单节点还起不来，就是它自己的问题，不再拆
             if len(chunk) == 1:
                 results[offset] = {"alive": False, "latency_ms": 0, "exit_ip": None, "error": err}
+                if progress is not None:
+                    progress(offset, results[offset:offset + 1])
                 return
             # 对半拆开各自重试：坏的那一半会继续拆到单节点，好的一半正常探活
             mid = len(chunk) // 2
@@ -487,6 +489,8 @@ def _probe_chunk(chunk, results, offset, timeout, workers, mihomo, pp, depth=0,
     except Exception as exc:
         for i in range(len(chunk)):
             results[offset + i] = {"alive": False, "latency_ms": 0, "exit_ip": None, "error": str(exc)[:120]}
+        if progress is not None:
+            progress(offset, results[offset:offset + len(chunk)])
     finally:
         with ACTIVE_LOCK:
             if ACTIVE_PROC is proc:

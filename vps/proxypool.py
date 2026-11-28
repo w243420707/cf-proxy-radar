@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.3.3"
+VERSION = "2.3.4"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -1047,6 +1047,25 @@ def run_pipeline(conn, reason="manual", stop_event=None):
         if stop_event is not None and stop_event.is_set():
             raise RunStopped("用户手动停止")
 
+    # 心跳：节点测活一批可能跑很久，持续刷新 updated_at，
+    # 免得看门狗把还在正常跑的一轮误判成「5 分钟没进展」。
+    heartbeat_stop = threading.Event()
+
+    def heartbeat():
+        while not heartbeat_stop.wait(20):
+            try:
+                with DB_LOCK:
+                    conn.execute(
+                        "UPDATE runs SET updated_at=? WHERE id=? AND phase NOT IN ('done','error')",
+                        (int(time.time() * 1000), run_id),
+                    )
+                    conn.commit()
+            except Exception:
+                pass
+
+    hb = threading.Thread(target=heartbeat, daemon=True)
+    hb.start()
+
     try:
         ensure_active()
         # --- ingest：所有源拉一次，再按内容自动判定是普通列表还是订阅
@@ -1222,6 +1241,8 @@ def run_pipeline(conn, reason="manual", stop_event=None):
 
             def save_node_chunk(offset, chunk_results):
                 nonlocal node_alive, node_checked
+                if stop_event is not None and stop_event.is_set():
+                    return
                 now = int(time.time() * 1000)
                 out = []
                 for j, res in enumerate(chunk_results):
@@ -1240,7 +1261,8 @@ def run_pipeline(conn, reason="manual", stop_event=None):
                 )
                 node_checked += len(chunk_results)
                 conn.execute(
-                    "UPDATE runs SET checked=?, alive=?, phase='node-geo', updated_at=? WHERE id=?",
+                    "UPDATE runs SET checked=?, alive=?, phase='node-geo', updated_at=? "
+                    "WHERE id=? AND phase NOT IN ('done','error')",
                     (checked + node_checked, alive_base + node_alive, now, run_id),
                 )
                 conn.commit()
@@ -1264,7 +1286,8 @@ def run_pipeline(conn, reason="manual", stop_event=None):
             checked += len(node_items)
             alive = alive_base + node_alive
             conn.execute(
-                "UPDATE runs SET checked=?, alive=?, phase='node-geo', updated_at=? WHERE id=?",
+                "UPDATE runs SET checked=?, alive=?, phase='node-geo', updated_at=? "
+                    "WHERE id=? AND phase NOT IN ('done','error')",
                 (checked, alive, int(time.time() * 1000), run_id),
             )
             conn.commit()
@@ -1327,6 +1350,9 @@ def run_pipeline(conn, reason="manual", stop_event=None):
         set_setting(conn, "last_finish_ts", str(failed_at))
         cleanup_all(conn, allow_vacuum=False)
         return run_id
+    finally:
+        heartbeat_stop.set()
+        hb.join(timeout=1)
 
 
 def cleanup_all(conn, allow_vacuum=True):
@@ -1456,6 +1482,11 @@ def reap_stale_run(conn):
     last = row["updated_at"] or row["started_at"]
     idle = int(time.time() * 1000) - last
     if idle > stale_after_ms(conn):
+        # 判中断要连后台一起停：只改数据库，worker 会继续跑并占着锁
+        ev = RUNNING.get("stop")
+        if ev is not None and RUN_LOCK.locked():
+            ev.set()
+            stop_current_probe()
         close_run(conn, row["id"], "已 %d 分钟没有进展，判定中断" % max(1, idle // 60000))
         set_setting(conn, "last_finish_ts", str(int(time.time() * 1000)))
         return True

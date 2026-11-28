@@ -308,6 +308,8 @@ function loadState(){
     var a=d.active;
     var wasActive=!!S.active;
     S.active=a||null;
+    var alive=0,total=0;
+    (S.summary||[]).forEach(function(r){if(r.alive)alive+=r.cnt;total+=r.cnt;});
     if(a){
       el('phaseText').textContent=a.phase;el('phasePill').classList.add('run');
       var pct=a.total?Math.min(100,Math.round(a.checked/a.total*100)):0;
@@ -317,16 +319,15 @@ function loadState(){
     }else{
       el('phaseText').textContent='空闲';el('phasePill').classList.remove('run');
       el('runFill').style.width='100%';el('runPct').textContent='';
-      var msg=d.last?('上次运行 '+fmt(d.last.finished_at)+' · 存活 '+d.last.alive+' / '+d.last.checked):'尚未运行';
+      var msg=d.last?('上次运行 '+fmt(d.last.finished_at)+' · 存活 '+d.last.alive+' / '+d.last.checked):'还没有完整跑完的轮次';
       if(d.lastError&&(!d.last||d.lastError.id>d.last.id)){
         msg+='　·　上一轮中断：'+(d.lastError.note||'未知原因');
       }
       el('runLine').textContent=msg;
-      el('kAlive').textContent=d.last?d.last.alive:'—';
-      el('kChecked').textContent=d.last?d.last.checked:'—';
+      // 中断的轮次也能通过实时聚合看到数据，KPI 别留空
+      el('kAlive').textContent=d.last?d.last.alive:(total?alive:'—');
+      el('kChecked').textContent=d.last?d.last.checked:(total?total:'—');
     }
-    var alive=0,total=0;
-    (S.summary||[]).forEach(function(r){if(r.alive)alive+=r.cnt;total+=r.cnt;});
     el('kRate').textContent=total?Math.round(alive/total*100)+'%':'—';
     el('kLast').textContent=d.last?fmt(d.last.finished_at):'—';
     renderCountries();renderCountryOptions();

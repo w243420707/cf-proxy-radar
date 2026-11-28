@@ -370,9 +370,9 @@ async function finalize(env, run) {
   await exec(
     env,
     'INSERT OR REPLACE INTO run_summary (run_id, country_code, country, proto, alive, cnt) ' +
-      "SELECT ?, COALESCE(g.country_code,'UNKNOWN'), COALESCE(g.country,'未知'), p.proto, r.alive, COUNT(*) " +
+      "SELECT ?, COALESCE(g.country_code,'UNKNOWN'), MIN(COALESCE(g.country,'未知')), p.proto, r.alive, COUNT(*) " +
       'FROM run_results r JOIN proxies p ON p.id = r.proxy_id LEFT JOIN ip_geo g ON g.ip = r.exit_ip ' +
-      'WHERE r.run_id = ? GROUP BY COALESCE(g.country_code,\'UNKNOWN\'), COALESCE(g.country,\'未知\'), p.proto, r.alive',
+      'WHERE r.run_id = ? GROUP BY COALESCE(g.country_code,\'UNKNOWN\'), p.proto, r.alive',
     [run.id, run.id]
   );
   await exec(env, "UPDATE runs SET phase = 'done', finished_at = ? WHERE id = ?", [Date.now(), run.id]);

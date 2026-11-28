@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.0.5"
+VERSION = "2.0.6"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -138,6 +138,13 @@ def init_db(conn):
         # 心跳：每推进一批就写一次，用来判断一轮是不是已经死了
         conn.execute("ALTER TABLE runs ADD COLUMN updated_at INTEGER")
         conn.execute("UPDATE runs SET updated_at = COALESCE(finished_at, started_at) WHERE updated_at IS NULL")
+    # 清洗历史归属地：国家代码统一大写、去空格，空值补默认名
+    conn.execute(
+        "UPDATE ip_geo SET country_code=UPPER(TRIM(country_code)), country=TRIM(country) "
+        "WHERE country_code<>UPPER(TRIM(country_code)) OR country<>TRIM(country)"
+    )
+    conn.execute("UPDATE ip_geo SET country_code='UNKNOWN' WHERE TRIM(country_code)=''")
+    conn.execute("UPDATE ip_geo SET country='未知' WHERE TRIM(country)=''")
     conn.commit()
 
 
@@ -478,9 +485,10 @@ def geo_lookup(ips, conn):
             for row, ip in zip(rows, batch):
                 if row.get("status") == "success":
                     out[ip] = {
-                        "cc": row.get("countryCode") or "UNKNOWN",
-                        "country": row.get("country") or "未知",
-                        "isp": row.get("isp") or "",
+                        # 国家代码统一大写去空格：历史数据里的大小写/空格差异会让汇总分组出现同码不同名
+                        "cc": (row.get("countryCode") or "").strip().upper() or "UNKNOWN",
+                        "country": (row.get("country") or "").strip() or "未知",
+                        "isp": (row.get("isp") or "").strip(),
                     }
         except Exception as exc:
             # 归属地失败不影响可用性，但要在日志里留痕，否则界面全是「未知」查不出原因
@@ -498,6 +506,42 @@ def geo_lookup(ips, conn):
         )
     conn.commit()
     return out
+
+
+def write_summary(conn, run_id):
+    """把一轮结果聚合成展示用的 run_summary。
+
+    分组必须只按主键 (run_id, country_code, proto, alive)：同一个国家代码偶尔会带
+    不同的英文名（ip-api 不同批次写法不一致），把 country 也放进 GROUP BY 会得到
+    「主键相同、国家名不同」的两行，INSERT 直接撞 UNIQUE，整轮被误判失败。
+    """
+    conn.execute("DELETE FROM run_summary WHERE run_id=?", (run_id,))
+    conn.execute(
+        "INSERT OR REPLACE INTO run_summary (run_id, country_code, country, proto, alive, cnt) "
+        "SELECT ?, COALESCE(g.country_code,'UNKNOWN'), MIN(COALESCE(g.country,'未知')), p.proto, r.alive, COUNT(*) "
+        "FROM run_results r JOIN proxies p ON p.id=r.proxy_id LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
+        "WHERE r.run_id=? GROUP BY COALESCE(g.country_code,'UNKNOWN'), p.proto, r.alive",
+        (run_id, run_id),
+    )
+    conn.commit()
+
+
+def live_summary(conn, run_id):
+    """实时聚合（检测途中、或汇总缺失时兜底），结构跟 run_summary 一致。"""
+    return [
+        dict(r)
+        for r in conn.execute(
+            "SELECT COALESCE(g.country_code,'UNKNOWN') AS country_code, "
+            "MIN(COALESCE(g.country,'未知')) AS country, p.proto AS proto, "
+            "r.alive AS alive, COUNT(*) AS cnt "
+            "FROM run_results r JOIN proxies p ON p.id=r.proxy_id "
+            "LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
+            "WHERE r.run_id=? "
+            "GROUP BY COALESCE(g.country_code,'UNKNOWN'), p.proto, r.alive "
+            "ORDER BY alive DESC, cnt DESC",
+            (run_id,),
+        )
+    ]
 
 
 # ---------------------------------------------------------------- 检测流程
@@ -627,14 +671,11 @@ def run_pipeline(conn, reason="manual"):
         conn.commit()
 
         # --- finalize
-        conn.execute("DELETE FROM run_summary WHERE run_id=?", (run_id,))
-        conn.execute(
-            "INSERT INTO run_summary (run_id, country_code, country, proto, alive, cnt) "
-            "SELECT ?, COALESCE(g.country_code,'UNKNOWN'), COALESCE(g.country,'未知'), p.proto, r.alive, COUNT(*) "
-            "FROM run_results r JOIN proxies p ON p.id=r.proxy_id LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
-            "WHERE r.run_id=? GROUP BY 1,2,3,4,5",
-            (run_id, run_id),
-        )
+        try:
+            write_summary(conn, run_id)
+        except Exception as exc:
+            # 汇总只是给界面看的缓存，写失败不该把整轮检测判死（原始结果都在 run_results）
+            sys.stderr.write("[finalize] 汇总写入失败：%s（检测结果不受影响）\n" % exc)
         conn.execute(
             "UPDATE runs SET phase='done', finished_at=?, updated_at=? WHERE id=?",
             (int(time.time() * 1000), int(time.time() * 1000), run_id),
@@ -684,6 +725,37 @@ def close_orphan_runs(conn, reason="服务重启，上轮中断"):
     for row in rows:
         close_run(conn, row["id"], reason)
     return len(rows)
+
+
+def repair_failed_finalize(conn):
+    """补收「检测跑完了、只是汇总那一步写失败」的轮次。
+
+    老版本按 country 一起分组，同名国家代码出现两种写法时 INSERT 撞 UNIQUE，
+    整轮被标成 error，其实 run_results 是完整的。启动时重写汇总并改回 done，
+    免得用户白跑一轮、页面还显示「上一轮中断」。
+    """
+    rows = conn.execute(
+        "SELECT id FROM runs WHERE phase='error' AND note LIKE '%UNIQUE constraint failed: run_summary%' "
+        "ORDER BY id DESC LIMIT 5"
+    ).fetchall()
+    fixed = 0
+    for row in rows:
+        rid = row["id"]
+        if not conn.execute("SELECT 1 FROM run_results WHERE run_id=? LIMIT 1", (rid,)).fetchone():
+            continue
+        try:
+            write_summary(conn, rid)
+        except Exception as exc:
+            sys.stderr.write("[repair] 第 %d 轮补汇总失败：%s\n" % (rid, exc))
+            continue
+        now = int(time.time() * 1000)
+        conn.execute(
+            "UPDATE runs SET phase='done', finished_at=COALESCE(finished_at, ?), updated_at=?, note=NULL WHERE id=?",
+            (now, now, rid),
+        )
+        conn.commit()
+        fixed += 1
+    return fixed
 
 
 def reap_stale_run(conn):
@@ -806,11 +878,16 @@ class Handler(BaseHTTPRequestHandler):
             run = self.conn.execute("SELECT MAX(id) AS rid FROM runs WHERE phase='done'").fetchone()
             rid = run["rid"] if run else None
             if not rid:
-                # 还没跑完过任何一轮（首次部署）才退回进行中的轮次，避免订阅端拿到空列表
+                # 还没跑完过任何一轮（首次部署 / 上轮 finalize 失败）：退回进行中或最近有结果的轮次
                 row = self.conn.execute(
                     "SELECT MAX(id) AS rid FROM runs WHERE phase NOT IN ('done','error')"
                 ).fetchone()
                 rid = row["rid"] if row else None
+                if not rid:
+                    row = self.conn.execute(
+                        "SELECT run_id AS rid FROM run_results GROUP BY run_id ORDER BY run_id DESC LIMIT 1"
+                    ).fetchone()
+                    rid = row["rid"] if row else None
             lines = []
             if rid:
                 sql = (
@@ -853,33 +930,31 @@ class Handler(BaseHTTPRequestHandler):
             last_error = self.conn.execute(
                 "SELECT * FROM runs WHERE phase='error' ORDER BY id DESC LIMIT 1"
             ).fetchone()
-            rid = active["id"] if active else (last["id"] if last else 0)
             summary = []
-            if rid:
-                if active:
-                    # 检测进行中：run_summary 要等 finalize 才写，这里直接对已测结果实时聚合，
-                    # 让仪表盘边测边出地区卡片。只走 idx_results_alive 的 run_id 前缀，代价很小。
-                    summary = [
-                        dict(r)
-                        for r in self.conn.execute(
-                            "SELECT COALESCE(g.country_code,'UNKNOWN') AS country_code, "
-                            "COALESCE(g.country,'未知') AS country, p.proto AS proto, "
-                            "r.alive AS alive, COUNT(*) AS cnt "
-                            "FROM run_results r JOIN proxies p ON p.id=r.proxy_id "
-                            "LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
-                            "WHERE r.run_id=? GROUP BY 1,2,3,4 ORDER BY alive DESC, cnt DESC",
-                            (rid,),
-                        )
-                    ]
-                else:
-                    summary = [
-                        dict(r)
-                        for r in self.conn.execute(
-                            "SELECT country_code, country, proto, alive, cnt FROM run_summary WHERE run_id=? "
-                            "ORDER BY alive DESC, cnt DESC",
-                            (rid,),
-                        )
-                    ]
+            if active:
+                # 检测进行中：run_summary 要等 finalize 才写，这里直接对已测结果实时聚合
+                rid = active["id"]
+                summary = live_summary(self.conn, rid)
+            elif last:
+                rid = last["id"]
+                summary = [
+                    dict(r)
+                    for r in self.conn.execute(
+                        "SELECT country_code, country, proto, alive, cnt FROM run_summary WHERE run_id=? "
+                        "ORDER BY alive DESC, cnt DESC",
+                        (rid,),
+                    )
+                ]
+                if not summary:
+                    # 汇总缺失（老版本 finalize 写失败留下的轮次）也照样能看
+                    summary = live_summary(self.conn, rid)
+            else:
+                # 还没有跑完的轮次：退回最近有结果的一轮，别让页面一片空白
+                row = self.conn.execute(
+                    "SELECT run_id AS rid FROM run_results GROUP BY run_id ORDER BY run_id DESC LIMIT 1"
+                ).fetchone()
+                rid = row["rid"] if row else 0
+                summary = live_summary(self.conn, rid) if rid else []
             return self._json(
                 {
                     "active": dict(active) if active else None,
@@ -908,6 +983,12 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     row = self.conn.execute("SELECT MAX(id) AS rid FROM runs WHERE phase='done'").fetchone()
                     rid = (row["rid"] if row else 0) or 0
+                    if not rid:
+                        # 没有完成轮次（上一轮 finalize 失败）：退回最近有结果的一轮
+                        row = self.conn.execute(
+                            "SELECT run_id AS rid FROM run_results GROUP BY run_id ORDER BY run_id DESC LIMIT 1"
+                        ).fetchone()
+                        rid = (row["rid"] if row else 0) or 0
             page = max(1, int(qs.get("page", ["1"])[0]))
             size = min(200, max(10, int(qs.get("size", ["50"])[0])))
             country = qs.get("country", [""])[0]
@@ -1132,6 +1213,9 @@ def main():
     orphans = close_orphan_runs(conn)
     if orphans:
         print("已收尾 %d 个上轮中断的运行（不处理的话界面会一直显示「进行中」）" % orphans, flush=True)
+    repaired = repair_failed_finalize(conn)
+    if repaired:
+        print("已补收 %d 个「检测完成但汇总写失败」的轮次，数据恢复为正常完成" % repaired, flush=True)
 
     threading.Thread(target=scheduler, args=(conn,), daemon=True).start()
 

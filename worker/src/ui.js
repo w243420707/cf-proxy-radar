@@ -215,7 +215,7 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return
 function loadState(){
   return api('/api/state').then(function(d){
     if(!d)return;
-    state.runId=d.runId||0;state.summary=d.summary||[];
+    state.runId=d.runId||0;state.summary=d.summary||[];state.live=!!d.live;
     el('timeoutMs').value=d.timeoutMs;el('scheduleHour').value=d.scheduleHour;
     var a=d.active;
     if(a){
@@ -251,7 +251,7 @@ function renderCountries(){
   var list=Object.keys(agg).map(function(k){return agg[k];}).filter(function(x){return x.alive>0;});
   list.sort(function(a,b){return b.alive-a.alive;});
   el('ccCount').textContent=list.length?list.length+' 个地区':'';
-  if(!list.length){box.innerHTML='<div class="muted">本轮还没有可用代理，等检测跑完再看。</div>';return;}
+  if(!list.length){box.innerHTML='<div class="muted">'+(state.live?'正在检测，结果会实时出现…':'本轮没有可用代理。')+'</div>';return;}
   list.forEach(function(c){
     var d=document.createElement('div');
     d.className='cc'+(state.country===c.cc?' on':'');

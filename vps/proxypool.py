@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.3.5"
+VERSION = "2.3.6"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -231,6 +231,12 @@ def init_db(conn):
     )
     conn.execute("UPDATE ip_geo SET country_code='UNKNOWN' WHERE TRIM(country_code)=''")
     conn.execute("UPDATE ip_geo SET country='未知' WHERE TRIM(country)=''")
+    # v2.3.6：地名翻译从 MyMemory 换成设置页配置的 AI 模型。旧机翻结果不可靠
+    # （BJ 被翻成「钣金」），清空映射并让 ip_geo 重新查一次，用新模型重翻。
+    if get_setting(conn, "geo_translator", "") != "ai-v1":
+        conn.execute("DELETE FROM geo_zh")
+        conn.execute("UPDATE ip_geo SET region=NULL, city=NULL WHERE region IS NOT NULL OR city IS NOT NULL")
+        set_setting(conn, "geo_translator", "ai-v1")
     conn.commit()
     # 升级引导：老库没有快照时，从最近一轮有结果的已完成检测补一份，
     # 否则升级后到下一轮跑完前，订阅会一直空着——那等于换了种方式制造空档。
@@ -647,45 +653,107 @@ def parse_line(line):
 
 # ---------------------------------------------------------------- 归属地
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-# 每次归属地查询最多新翻这么多条，避免一次把 MyMemory 每天 1000 词的额度耗尽
-GEO_TR_BUDGET = 150
 
-
-def _my_mem_translate(text, timeout=6):
-    """MyMemory 免费翻译，返回中文；失败/超配额返回空串。"""
+def _geo_translate_request(texts, base_url, api_key, model, timeout=30):
+    """批量调用兼容 OpenAI 接口的模型翻译一批英文地名。返回 (translated_list, ok_flag)。
+    如果 base_url / api_key / model 任意为空，直接返回原文列表且 ok_flag=False，不报错。
+    """
+    if not (base_url and api_key and model):
+        return texts, False
     try:
-        url = "https://api.mymemory.translated.net/get?q=%s&langpair=en|zh-CN" % urllib.parse.quote(text)
-        req = urllib.request.Request(url, headers={"User-Agent": "proxypool/2.0"})
+        import urllib.request, urllib.parse, json, time
+        # OpenAI 兼容格式：POST /v1/chat/completions
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": "你是专业的地理翻译官，把英文地名、省份、城市准确翻成中文，只返回中文，不要任何解释、不要加引号、不要加标点符号以外的标点。每行一个。"},
+                {"role": "user", "content": "把以下英文地名翻成中文，每行对应一个：\n" + "\n".join([f"{i+1}.{t}" for i, t in enumerate(texts)])}
+            ],
+            "temperature": 0,
+        }
+        base = base_url.rstrip("/")
+        # 用户可能填 https://host/v1，也可能只填 https://host
+        url = base + "/chat/completions" if base.endswith("/v1") else base + "/v1/chat/completions"
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        })
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
-        zh = ((data.get("responseData") or {}).get("translatedText") or "").strip()
-        if not zh or "MYMEMORY WARNING" in zh.upper():
-            return ""
-        return zh
-    except Exception:
-        return ""
+            result = json.loads(resp.read().decode("utf-8", "replace"))
+        choices = result.get("choices", [])
+        out = []
+        for c in choices:
+            msg = c.get("message", {}).get("content", "") or ""
+            # 每行一个，可能带换行，按行拆开
+            for line in msg.splitlines():
+                line = line.strip().strip('"').strip("'").strip()
+                if line:
+                    out.append(line)
+        # 未命中的保留原文
+        while len(out) < len(texts):
+            out.append(texts[len(out)])
+        return out, True
+    except Exception as e:
+        # 翻译出错：返回原文，不中断整轮
+        return texts, False
 
 
-def _place_zh(conn, text, budget):
-    """英文地名翻中文：先查 geo_zh 缓存，未命中才调接口（受 budget 限制）。
-    已经是中文的直接返回；翻译失败保留原文。"""
+def _needs_translate(text, cc):
+    """判断一个地名要不要送去翻译：中文跳过、中国地名跳过、2-5 位大写缩写跳过。"""
     text = (text or "").strip()
     if not text or CJK_RE.search(text):
-        return text
-    row = conn.execute("SELECT zh FROM geo_zh WHERE src=?", (text,)).fetchone()
-    if row:
-        return row["zh"]
-    if budget[0] <= 0:
-        return text
-    budget[0] -= 1
-    zh = _my_mem_translate(text)
-    if zh and zh != text and CJK_RE.search(zh):
-        conn.execute(
-            "INSERT OR REPLACE INTO geo_zh (src, zh, updated_at) VALUES (?,?,?)",
-            (text, zh, int(time.time() * 1000)),
-        )
-        return zh
-    return text
+        return False
+    if (cc or "").upper() == "CN":
+        return False
+    if re.fullmatch(r"[A-Z]{1,5}", text):
+        return False
+    return True
+
+
+def _resolve_places(conn, pairs):
+    """把一批 (cc, region, city) 里的英文地名翻成中文。
+    先查 geo_zh 缓存，未命中的按 40 条一批调 AI 模型，结果写回缓存。
+    返回 {(原文): 译文}。
+    """
+    need = []
+    for cc, region, city in pairs:
+        for t in (region, city):
+            if _needs_translate(t, cc) and t not in need:
+                need.append(t)
+    if not need:
+        return {}
+    resolved = {}
+    # 分批查缓存，避免一次 IN 几千个参数撞 SQLite 变量上限
+    for i in range(0, len(need), 500):
+        chunk = need[i : i + 500]
+        marks = ",".join("?" * len(chunk))
+        for row in conn.execute("SELECT src, zh FROM geo_zh WHERE src IN (%s)" % marks, chunk):
+            resolved[row["src"]] = row["zh"]
+
+    todo = [t for t in need if t not in resolved]
+    base = get_setting(conn, "ai_base_url", "")
+    key = get_setting(conn, "ai_api_key", "")
+    model = get_setting(conn, "ai_model", "")
+    if todo and base and key and model:
+        for i in range(0, len(todo), 40):
+            chunk = todo[i : i + 40]
+            out, ok = _geo_translate_request(chunk, base, key, model)
+            if not ok:
+                # 接口失败就整轮不翻，保留英文，避免反复打接口
+                sys.stderr.write("[geo] AI 翻译失败，本轮保留英文地名\n")
+                break
+            for src, zh in zip(chunk, out):
+                zh = (zh or "").strip()
+                # 模型可能返回「1. 莫尔黑德城」这种带序号的，去掉前缀
+                zh = re.sub(r"^\s*\d+[.、)]\s*", "", zh)
+                if zh and zh != src and CJK_RE.search(zh):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO geo_zh (src, zh, updated_at) VALUES (?,?,?)",
+                        (src, zh, int(time.time() * 1000)),
+                    )
+                    resolved[src] = zh
+    return resolved
 
 
 def geo_lookup(ips, conn):
@@ -693,34 +761,23 @@ def geo_lookup(ips, conn):
 
     缓存命中要求 region IS NOT NULL：那是 v2.0.7 起才写的字段，老行是 NULL，
     会被重新查一次把省/市补上（一次性回填），之后照常走缓存。
-    新增：ip-api 只给英文 province/city，这里用 MyMemory 翻译一次并写进 SQLite，
-    这样下次查询直接读中文，不再消耗翻译配额。
+    ip-api 只给英文 province/city；这里把英文地名批量交给设置页配置的 AI 模型翻译，
+    结果写进 geo_zh 缓存表，同一个地名只翻一次。
     """
     ips = [ip for ip in dict.fromkeys(ips) if ip]
     if not ips:
         return {}
     out = {}
-    budget = [GEO_TR_BUDGET]  # 整轮共享额度，不是每个 IP 各 150 条
     marks = ",".join("?" * len(ips))
     for row in conn.execute(
         "SELECT ip, country_code, country, region, city, isp FROM ip_geo WHERE ip IN (%s) AND region IS NOT NULL" % marks,
         ips,
     ):
-        region = row["region"] or ""
-        city = row["city"] or ""
-        # 老库里存的是英文地名：读的时候补翻一次并回写，之后就走中文缓存
-        region_zh = _place_zh(conn, region, budget) if region else ""
-        city_zh = _place_zh(conn, city, budget) if city else ""
-        if region_zh != region or city_zh != city:
-            conn.execute(
-                "UPDATE ip_geo SET region=?, city=? WHERE ip=?",
-                (region_zh, city_zh, row["ip"]),
-            )
         out[row["ip"]] = {
             "cc": row["country_code"],
             "country": row["country"],
-            "region": region_zh,
-            "city": city_zh,
+            "region": row["region"] or "",
+            "city": row["city"] or "",
             "isp": row["isp"],
         }
 
@@ -742,23 +799,13 @@ def geo_lookup(ips, conn):
                 rows = json.loads(resp.read().decode())
             for row, ip in zip(rows, batch):
                 if row.get("status") == "success":
-                    cc = (row.get("countryCode") or "").strip().upper() or "UNKNOWN"
-                    country = (row.get("country") or "").strip() or "未知"
-                    region_raw = (row.get("regionName") or "").strip()
-                    city_raw = (row.get("city") or "").strip()
-                    # ip-api 只给英文，MyMemory 翻译一次并写进 SQLite 缓存（整轮共享 150 条额度，之后直接读缓存）
-                    region_zh = _place_zh(conn, region_raw, budget) if region_raw else ""
-                    city_zh = _place_zh(conn, city_raw, budget) if city_raw else ""
-                    conn.execute(
-                        "INSERT OR REPLACE INTO ip_geo (ip, country_code, country, region, city, isp, updated_at) VALUES (?,?,?,?,?,?,?)",
-                        (ip, cc, country, region_zh, city_zh, row.get("isp") or "", int(time.time() * 1000)),
-                    )
                     out[ip] = {
-                        "cc": cc,
-                        "country": country,
-                        "region": region_zh,
-                        "city": city_zh,
-                        "isp": row.get("isp") or "",
+                        # 国家代码统一大写去空格：历史数据里的大小写/空格差异会让汇总分组出现同码不同名
+                        "cc": (row.get("countryCode") or "").strip().upper() or "UNKNOWN",
+                        "country": (row.get("country") or "").strip() or "未知",
+                        "region": (row.get("regionName") or "").strip(),
+                        "city": (row.get("city") or "").strip(),
+                        "isp": (row.get("isp") or "").strip(),
                     }
         except Exception as exc:
             # 归属地失败不影响可用性，但要在日志里留痕，否则界面全是「未知」查不出原因
@@ -766,6 +813,13 @@ def geo_lookup(ips, conn):
         if i + 100 < len(pending):
             # ip-api 免费额度 45 次/分钟，批间留 4.2 秒；最后一批不用等
             time.sleep(4.2)
+
+    # 批量翻译英文地名（老库里的英文也会在这里补翻）
+    pairs = [(g["cc"], g["region"], g["city"]) for g in out.values()]
+    resolved = _resolve_places(conn, pairs)
+    for g in out.values():
+        g["region"] = resolved.get(g["region"], g["region"])
+        g["city"] = resolved.get(g["city"], g["city"])
 
     now = int(time.time() * 1000)
     for ip, g in out.items():
@@ -2064,6 +2118,9 @@ class Handler(BaseHTTPRequestHandler):
                     "discoverDailyCap": discover_daily_cap(self.conn),
                     "discoverStaleDays": discover_stale_days(self.conn),
                     "discoverQueries": "\n".join(discover_queries(self.conn)),
+                    "aiBaseUrl": get_setting(self.conn, "ai_base_url", ""),
+                    "aiModel": get_setting(self.conn, "ai_model", ""),
+                    "aiKeySet": bool(get_setting(self.conn, "ai_api_key", "")),
                     "lastDiscover": dict(row) if (row := self.conn.execute(
                         "SELECT * FROM discover_log WHERE status<>'running' ORDER BY id DESC LIMIT 1"
                     ).fetchone()) else None,
@@ -2197,6 +2254,18 @@ class Handler(BaseHTTPRequestHandler):
             ok = start_discover_async(self.conn)
             return self._json({"ok": ok, "message": "已开始搜集" if ok else "正在搜集，请稍候"})
 
+        if path == "/api/ai-test":
+            body = self._body()
+            base = str(body.get("aiBaseUrl") or get_setting(self.conn, "ai_base_url", "")).strip().rstrip("/")
+            key = str(body.get("aiApiKey") or get_setting(self.conn, "ai_api_key", "")).strip()
+            model = str(body.get("aiModel") or get_setting(self.conn, "ai_model", "")).strip()
+            if not (base and key and model):
+                return self._json({"ok": False, "error": "Base URL、密钥、模型都要填"})
+            out, ok = _geo_translate_request(["New York", "Tokyo", "London"], base, key, model)
+            if not ok:
+                return self._json({"ok": False, "error": "调用失败，检查地址 / 密钥 / 模型"})
+            return self._json({"ok": True, "sample": " / ".join(x for x in out[:3] if x)})
+
         if path == "/api/stop":
             ev = RUNNING.get("stop")
             if ev is None or not RUN_LOCK.locked():
@@ -2278,6 +2347,20 @@ class Handler(BaseHTTPRequestHandler):
                 raw = body.get("discoverQueries")
                 raw = "" if raw is None else str(raw)
                 set_setting(self.conn, "discover_queries", "\n".join(normalize_queries(raw)))
+            if "aiBaseUrl" in body:
+                v = str(body.get("aiBaseUrl") or "").strip().rstrip("/")
+                if v and not re.match(r"^https?://", v):
+                    v = ""
+                set_setting(self.conn, "ai_base_url", v)
+            if "aiModel" in body:
+                set_setting(self.conn, "ai_model", str(body.get("aiModel") or "").strip()[:120])
+            # 密钥只写不读：留空表示保持原值，传 __clear__ 才清空
+            if "aiApiKey" in body:
+                v = str(body.get("aiApiKey") or "").strip()
+                if v == "__clear__":
+                    set_setting(self.conn, "ai_api_key", "")
+                elif v:
+                    set_setting(self.conn, "ai_api_key", v[:400])
             for key, store_key, cap, default in (
                 ("discoverDailyCap", "discover_daily_cap", 50, 10),
                 ("discoverStaleDays", "discover_stale_days", 60, 7),

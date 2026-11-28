@@ -249,6 +249,7 @@ APP_BODY = r"""
         <button data-tab="runs">运行历史</button>
       </div>
       <div class="panel" id="tab-sources">
+        <h2 style="margin-top:0">手动添加</h2>
         <div class="row">
           <input id="srcUrl" name="ppr_source_box" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" placeholder="https://cdn.jsdelivr.net/gh/.../data.txt" style="flex:1;min-width:240px">
           <button class="primary" id="srcAdd">添加源</button>
@@ -259,11 +260,29 @@ APP_BODY = r"""
           <div class="row" style="margin-top:8px"><button id="srcBulkAdd">批量导入</button><span class="muted" style="font-size:12px">已存在的链接会自动跳过，不会重复添加</span></div>
         </div>
         <div id="srcList" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)"></div>
+
+        <div class="sub-head" style="margin-top:22px;padding-top:16px;border-top:1px solid var(--border)">
+          <h2>自动搜集</h2>
+          <span class="muted" id="discoverSummary" style="font-size:12px">加载中…</span>
+          <button id="discoverNow" style="margin-left:auto">立即搜集一次</button>
+        </div>
+        <div class="muted" style="font-size:12px;margin-top:4px">每天按设定时刻从 GitHub 搜集订阅 / 代理池链接，自动启用并参与检测；连续多天没出可用节点的源会自动淘汰。</div>
+        <div id="discoverList" style="margin-top:10px"></div>
+
+        <div class="sub-head" style="margin-top:20px;padding-top:14px;border-top:1px solid var(--border)">
+          <h2>已淘汰</h2>
+          <span class="muted" style="font-size:12px">长期无可用节点，已从检测中移除且不再自动录用；点「复用」可恢复</span>
+        </div>
+        <div id="prunedList" style="margin-top:10px"></div>
       </div>
       <div class="panel hide" id="tab-params">
         <div class="row"><span class="lab">单条超时 (ms)</span><input id="timeoutMs" type="number" min="500" max="10000" step="500" style="width:110px"><button id="saveTimeout">保存</button></div>
         <div class="row"><span class="lab">并发数</span><input id="checkWorkers" type="number" min="5" max="200" step="5" style="width:110px"><button id="saveWorkers">保存</button><span class="muted" style="font-size:12px">同时探测的代理数，越大越快但更耗资源</span></div>
         <div class="row"><span class="lab">运行间隔（分钟）</span><input id="runIntervalMin" type="number" min="1" step="1" style="width:110px"><button id="saveInterval">保存</button><span class="muted" style="font-size:12px">从上轮跑完开始计时，最小 1 分钟</span></div>
+        <div class="row" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border)"><span class="lab">GitHub 自动搜集</span><select id="discoverEnabled"><option value="1">开启</option><option value="0">关闭</option></select><button id="saveDiscoverEnabled">保存</button></div>
+        <div class="row"><span class="lab">搜集时刻</span><input id="discoverTime" type="time" style="width:110px"><button id="saveDiscoverTime">保存</button><span class="muted" style="font-size:12px">本地时区，24 小时制，每天到点搜一次</span></div>
+        <div class="row"><span class="lab">每日新增上限</span><input id="discoverDailyCap" type="number" min="1" max="50" step="1" style="width:110px"><button id="saveDiscoverCap">保存</button><span class="muted" style="font-size:12px">防止一次搜到太多低质量源拖慢检测</span></div>
+        <div class="row"><span class="lab">淘汰天数</span><input id="discoverStaleDays" type="number" min="1" max="60" step="1" style="width:110px"><button id="saveDiscoverStale">保存</button><span class="muted" style="font-size:12px">自动源连续这么多天没有可用节点就淘汰</span></div>
         <div class="row" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border)">
           <input id="oldPw" type="password" placeholder="原密码" style="width:140px">
           <input id="newPw" type="password" placeholder="新密码（≥8 位）" style="width:170px">
@@ -387,7 +406,7 @@ function renderRoute(){
     if(r.qs.region!==undefined){S.region=r.qs.region;S.page=1;}
     loadState().then(function(){el('country').value=S.country;loadRegions().then(loadProxies);});
   }
-  if(r.view==='settings'){loadSources();loadRuns();loadState();}
+  if(r.view==='settings'){loadSources();loadDiscovered();loadPruned();loadRuns();loadState();}
 }
 
 function loadState(){
@@ -396,6 +415,16 @@ function loadState(){
     S.runId=d.runId||0;S.summary=d.summary||[];
     el('timeoutMs').value=d.timeoutMs;el('runIntervalMin').value=d.runIntervalMin;
     el('checkWorkers').value=d.checkWorkers||80;
+    el('discoverEnabled').value=d.discoverEnabled?'1':'0';
+    el('discoverTime').value=d.discoverTime||'03:30';
+    el('discoverDailyCap').value=d.discoverDailyCap||10;
+    el('discoverStaleDays').value=d.discoverStaleDays||7;
+    var last=d.lastDiscover;
+    el('discoverSummary').textContent='每天 '+(d.discoverTime||'03:30')+' 搜集 · '+
+      (last?('上次找到 '+(last.found||0)+' 条 / 新增 '+(last.added||0)+' 条'+
+             (last.pruned?(' / 淘汰 '+last.pruned+' 条'):'')+
+             (last.status!=='ok'?('（'+last.status+'）'):'')):'还没搜集过')+
+      ' · 已淘汰 '+(d.prunedCount||0)+' 条';
     var a=d.active;
     var wasActive=!!S.active;
     S.active=a||null;
@@ -530,16 +559,63 @@ function loadProxies(){
   });
 }
 
+function srcRow(s,actions){
+  var row=document.createElement('div');row.className='src';
+  row.innerHTML='<span class="u" title="'+esc(s.url)+'">'+esc(s.url)+'</span>'+actions;
+  return row;
+}
+function bindDel(btn,id,msg,after){
+  btn.onclick=function(){
+    api('/api/sources?id='+id,{method:'DELETE'}).then(function(){toast(msg||'已删除');after();});
+  };
+}
 function loadSources(){
   return api('/api/sources').then(function(d){
     var box=el('srcList');box.innerHTML='';
-    if(!d.rows||!d.rows.length){box.innerHTML='<div class="empty">还没有代理源</div>';return;}
-    d.rows.forEach(function(s){
-      var row=document.createElement('div');row.className='src';
-      row.innerHTML='<span class="u">'+esc(s.url)+'</span><button class="ghost" data-del="'+s.id+'">删除</button>';
-      row.querySelector('[data-del]').onclick=function(){
-        api('/api/sources?id='+s.id,{method:'DELETE'}).then(function(){toast('已删除');loadSources();});
+    var rows=(d.rows||[]).filter(function(s){return s.origin!=='discover';});
+    if(!rows.length){box.innerHTML='<div class="empty">还没有手动添加的代理源</div>';return;}
+    rows.forEach(function(s){
+      var row=srcRow(s,'<button class="ghost" data-del="'+s.id+'">删除</button>');
+      bindDel(row.querySelector('[data-del]'),s.id,'已删除',loadSources);
+      box.appendChild(row);
+    });
+  });
+}
+function loadDiscovered(){
+  return api('/api/sources').then(function(d){
+    var box=el('discoverList');box.innerHTML='';
+    var rows=(d.rows||[]).filter(function(s){return s.origin==='discover'&&s.status==='active';});
+    if(!rows.length){box.innerHTML='<div class="empty">还没有自动搜集的源，可点「立即搜集一次」试试</div>';return;}
+    rows.forEach(function(s){
+      var when=s.last_alive_at?fmt(s.last_alive_at):'尚无可用节点';
+      var acts='<span class="badge">自动</span><span class="muted" style="font-size:11.5px">'+when+'</span>'+
+        '<button class="ghost" data-tog="'+s.id+'">'+(s.enabled?'禁用':'启用')+'</button>'+
+        '<button class="ghost" data-del="'+s.id+'">删除</button>';
+      var row=srcRow(s,acts);
+      row.querySelector('[data-tog]').onclick=function(){
+        api('/api/sources/toggle',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({id:s.id,enabled:!s.enabled})}).then(function(){loadDiscovered();});
       };
+      bindDel(row.querySelector('[data-del]'),s.id,'已删除并拉黑，明天不会再自动加回',function(){loadDiscovered();loadState();});
+      box.appendChild(row);
+    });
+  });
+}
+function loadPruned(){
+  return api('/api/sources').then(function(d){
+    var box=el('prunedList');box.innerHTML='';
+    var rows=(d.rows||[]).filter(function(s){return s.origin==='discover'&&s.status==='pruned';});
+    if(!rows.length){box.innerHTML='<div class="empty">暂无淘汰记录</div>';return;}
+    rows.forEach(function(s){
+      var row=srcRow(s,'<button class="ghost" data-restore="'+s.id+'">复用</button>'+
+        '<button class="ghost" data-del="'+s.id+'">删除</button>');
+      row.querySelector('[data-restore]').onclick=function(){
+        api('/api/sources/restore',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({id:s.id})}).then(function(d){
+          toast(d.message||'已复用');loadPruned();loadDiscovered();loadState();
+        });
+      };
+      bindDel(row.querySelector('[data-del]'),s.id,'已删除',loadPruned);
       box.appendChild(row);
     });
   });
@@ -571,7 +647,7 @@ Array.prototype.forEach.call(document.querySelectorAll('.seg button'),function(b
     ['sources','params','runs'].forEach(function(k){el('tab-'+k).classList.add('hide');});
     el('tab-'+b.getAttribute('data-tab')).classList.remove('hide');
     if(b.getAttribute('data-tab')==='runs')loadRuns();
-    if(b.getAttribute('data-tab')==='sources')loadSources();
+    if(b.getAttribute('data-tab')==='sources'){loadSources();loadDiscovered();loadPruned();}
   };
 });
 el('runBtn').onclick=function(){api('/api/run-now',{method:'POST'}).then(function(d){toast(d.message||'已排队');loadState();});};
@@ -637,6 +713,21 @@ el('saveWorkers').onclick=function(){
 el('saveInterval').onclick=function(){
   api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({runIntervalMin:Number(el('runIntervalMin').value)})})
     .then(function(){toast('已保存');});
+};
+function saveSetting(payload,msg){
+  api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
+    .then(function(){toast(msg||'已保存');});
+}
+el('saveDiscoverEnabled').onclick=function(){saveSetting({discoverEnabled:el('discoverEnabled').value});};
+el('saveDiscoverTime').onclick=function(){saveSetting({discoverTime:el('discoverTime').value});};
+el('saveDiscoverCap').onclick=function(){saveSetting({discoverDailyCap:Number(el('discoverDailyCap').value)});};
+el('saveDiscoverStale').onclick=function(){saveSetting({discoverStaleDays:Number(el('discoverStaleDays').value)});};
+el('discoverNow').onclick=function(){
+  var btn=el('discoverNow');btn.disabled=true;
+  api('/api/discover-now',{method:'POST'}).then(function(d){
+    toast(d.message||'已开始搜集');
+    setTimeout(function(){btn.disabled=false;loadDiscovered();loadPruned();loadState();},8000);
+  }).catch(function(){btn.disabled=false;toast('触发失败');});
 };
 el('savePw').onclick=function(){
   api('/api/password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({old:el('oldPw').value,new:el('newPw').value})})

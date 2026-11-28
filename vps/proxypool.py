@@ -26,6 +26,7 @@ import struct
 import sys
 import threading
 import time
+from datetime import datetime
 from nodes import (
     detect_subscription, parse_share_link, parse_subscription, node_fingerprint,
     export_v2ray, export_clash, export_singbox, node_display_name,
@@ -33,11 +34,12 @@ from nodes import (
 from cores import core_status, ensure_cores, probe_nodes, validate_singbox
 import urllib.request
 import urllib.parse
+import urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.2.7"
+VERSION = "2.3.0"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -165,16 +167,36 @@ def init_db(conn):
           checked_at INTEGER,
           PRIMARY KEY (run_id, node_id)
         );
+        CREATE TABLE IF NOT EXISTS discover_log (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          started_at INTEGER NOT NULL, finished_at INTEGER,
+          found INTEGER NOT NULL DEFAULT 0, added INTEGER NOT NULL DEFAULT 0,
+          pruned INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'ok', note TEXT
+        );
+        CREATE TABLE IF NOT EXISTS source_blacklist (
+          url TEXT PRIMARY KEY, created_at INTEGER NOT NULL, reason TEXT
+        );
         """
     )
     # 订阅源标记：老行默认 list（纯文本 ip:port），语义正确
     scols = {r["name"] for r in conn.execute("PRAGMA table_info(sources)")}
     if "kind" not in scols:
         conn.execute("ALTER TABLE sources ADD COLUMN kind TEXT NOT NULL DEFAULT 'list'")
+    # 自动搜集的来源标记：老行都是手动添加的，默认 manual
+    for col, ddl in (
+        ("origin", "TEXT NOT NULL DEFAULT 'manual'"),
+        ("discovered_at", "INTEGER"),
+        ("last_alive_at", "INTEGER"),
+        ("status", "TEXT NOT NULL DEFAULT 'active'"),
+    ):
+        if col not in scols:
+            conn.execute("ALTER TABLE sources ADD COLUMN %s %s" % (col, ddl))
     # 轻量迁移：老库补字段
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(proxies)")}
     if "fail_streak" not in cols:
         conn.execute("ALTER TABLE proxies ADD COLUMN fail_streak INTEGER NOT NULL DEFAULT 0")
+    if "source_id" not in cols:
+        conn.execute("ALTER TABLE proxies ADD COLUMN source_id INTEGER NOT NULL DEFAULT 0")
     rcols = {r["name"] for r in conn.execute("PRAGMA table_info(runs)")}
     if "updated_at" not in rcols:
         # 心跳：每推进一批就写一次，用来判断一轮是不是已经死了
@@ -220,6 +242,33 @@ def parse_run_interval(value):
 def run_interval_min(conn):
     """读侧统一走同一套兜底，防止老库里存了 0 导致每 30 秒狂跑一轮。"""
     return parse_run_interval(get_setting(conn, "run_interval_min", "1440"))
+
+
+# ---------------------------------------------------------------- GitHub 自动搜集配置
+DISCOVER_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def discover_enabled(conn):
+    return get_setting(conn, "discover_enabled", "1") == "1"
+
+
+def discover_time(conn):
+    v = get_setting(conn, "discover_time", "03:30") or ""
+    return v if DISCOVER_TIME_RE.match(v) else "03:30"
+
+
+def discover_daily_cap(conn):
+    try:
+        return min(50, max(1, int(get_setting(conn, "discover_daily_cap", "10"))))
+    except (TypeError, ValueError, OverflowError):
+        return 10
+
+
+def discover_stale_days(conn):
+    try:
+        return min(60, max(1, int(get_setting(conn, "discover_stale_days", "7"))))
+    except (TypeError, ValueError, OverflowError):
+        return 7
 
 
 # ---------------------------------------------------------------- 认证
@@ -808,16 +857,19 @@ def run_pipeline(conn, reason="manual", stop_event=None):
             for line in text.splitlines():
                 item = parse_line(line)
                 if item:
-                    unique[(item["proto"], item["host"], item["port"], item["username"])] = item
+                    # 带上来源 id：普通 txt 代理池也要能归因到源，供「7 天无存活」淘汰使用
+                    unique[(item["proto"], item["host"], item["port"], item["username"])] = (
+                        item, source["id"]
+                    )
         conn.commit()
         ensure_active()
         if unique:
             conn.executemany(
-                "INSERT INTO proxies (proto, host, port, username, password, first_seen, last_seen) "
-                "VALUES (?,?,?,?,?,?,?) ON CONFLICT(proto, host, port, username) "
+                "INSERT INTO proxies (proto, host, port, username, password, first_seen, last_seen, source_id) "
+                "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(proto, host, port, username) "
                 "DO UPDATE SET last_seen=excluded.last_seen, password=excluded.password",
                 [
-                    (k[0], k[1], k[2], k[3], v["password"], now, now)
+                    (k[0], k[1], k[2], k[3], v[0]["password"], now, now, v[1])
                     for k, v in unique.items()
                 ],
             )
@@ -1005,6 +1057,11 @@ def run_pipeline(conn, reason="manual", stop_event=None):
             (done_at, done_at, run_id),
         )
         set_setting(conn, "last_finish_ts", str(done_at))
+        # 淘汰自动源：只做状态变更，失败也不影响本轮检测结果
+        try:
+            prune_stale_sources(conn, run_id)
+        except Exception as exc:
+            sys.stderr.write("[prune] 自动源淘汰失败：%s\n" % exc)
         cleanup_all(conn, allow_vacuum=False)
         return run_id
     except Exception as exc:
@@ -1173,6 +1230,230 @@ def start_run_async(conn, reason="manual"):
     return True
 
 
+# ---------------------------------------------------------------- GitHub 自动搜集
+DISCOVER_LOCK = threading.Lock()
+DISCOVER_QUERIES = (
+    "proxy subscription in:name,description,readme,topics",
+    "clash yaml in:name,description,readme,topics",
+    "v2ray sub in:name,description,readme,topics",
+    "订阅 节点 in:name,description,readme,topics",
+    "free proxy list in:name,description,readme,topics",
+)
+DISCOVER_PER_PAGE = 20
+DISCOVER_MAX_REPOS = 30
+DISCOVER_SLEEP = 1.5
+# 抓 http(s) URL：中文/README 里常见用反引号、尖括号、中文标点包住，这里一起截断
+_URL_RE = re.compile(r"https?://[^\s<>\"'`，。；、）)\]}]+")
+_BAD_URL_RE = re.compile(
+    r"(github\.com|shields\.io|badge|travis-ci|codecov|readthedocs|gitbook|\.(png|jpe?g|gif|svg|webp)(\?|$))",
+    re.I,
+)
+_HINT_RE = re.compile(
+    r"(sub|subscribe|subscription|clash|v2ray|vmess|ssr?|trojan|proxy|pool|free|订阅|节点|代理|all\.txt|data\.txt)",
+    re.I,
+)
+_SHAPE_RE = re.compile(r"(\.txt(\?|$)|/sub|sub\?|subscribe|clash|v2ray|vmess|\.ya?ml(\?|$))", re.I)
+_STRONG_LINE_RE = re.compile(r"(订阅地址|订阅链接|sub\s*url|subscription\s*link|节点链接)", re.I)
+
+
+def extract_links(text):
+    """从 README 文本里提取像订阅 / 代理池的链接。只做文本规则，不探活。"""
+    out = []
+    for line in (text or "").splitlines():
+        for u in _URL_RE.findall(line):
+            u = u.strip().rstrip(".,;:!?)]}>")
+            if not u.startswith(("http://", "https://")) or _BAD_URL_RE.search(u):
+                continue
+            if not (_HINT_RE.search(u) or _HINT_RE.search(line)):
+                continue
+            if not (_SHAPE_RE.search(u) or _STRONG_LINE_RE.search(line)):
+                continue
+            out.append(u)
+    return list(dict.fromkeys(out))
+
+
+def discover_due(conn, now=None):
+    """到点且今天没跑过才 True。传 now 方便离线单测。"""
+    if not discover_enabled(conn):
+        return False
+    n = now or datetime.now()
+    today, hhmm = n.strftime("%Y-%m-%d"), n.strftime("%H:%M")
+    if get_setting(conn, "last_discover_day", "") == today:
+        return False
+    return hhmm >= discover_time(conn)
+
+
+def _discover_http(url, timeout=DISCOVER_SLEEP + 8.5):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "proxypool/2.0",
+        "Accept": "application/vnd.github+json",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(), resp.headers
+
+
+def discover_once(conn):
+    """匿名搜索 GitHub 仓库，读 README 提取候选链接。返回 (links, status, note)。"""
+    repos, note, status = [], [], "ok"
+    deadline = time.time() + 180
+    for q in DISCOVER_QUERIES:
+        if time.time() > deadline:
+            status = "timeout"
+            break
+        api = ("https://api.github.com/search/repositories?q=%s&sort=stars&order=desc&per_page=%d"
+               % (urllib.parse.quote(q), DISCOVER_PER_PAGE))
+        try:
+            raw, headers = _discover_http(api, timeout=10)
+            if headers.get("X-RateLimit-Remaining") == "0":
+                status = "rate_limited"
+                break
+            data = json.loads(raw.decode("utf-8", "replace"))
+            for item in data.get("items", []):
+                full = item.get("full_name") or ""
+                if full and item.get("default_branch"):
+                    repos.append((full, item["default_branch"], item.get("stargazers_count") or 0))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (403, 429):
+                status = "rate_limited"
+                note.append("GitHub 限流 %d" % exc.code)
+                break
+            note.append("搜索失败 %s：%s" % (q, exc.code))
+        except Exception as exc:
+            note.append("搜索失败 %s：%s" % (q, str(exc)[:80]))
+        time.sleep(DISCOVER_SLEEP)
+
+    # 去重后按 stars 取前 N 个；stars 高的仓库 README 质量更稳
+    uniq = {}
+    for full, branch, stars in repos:
+        if full not in uniq or stars > uniq[full][1]:
+            uniq[full] = (branch, stars)
+    ranked = sorted(uniq.items(), key=lambda kv: kv[1][1], reverse=True)[:DISCOVER_MAX_REPOS]
+
+    links = []
+    for full, (branch, _stars) in ranked:
+        if time.time() > deadline:
+            status = "timeout"
+            break
+        raw_url = "https://raw.githubusercontent.com/%s/%s/README.md" % (full, branch)
+        try:
+            raw, _ = _discover_http(raw_url, timeout=10)
+            links.extend(extract_links(raw.decode("utf-8", "replace")))
+        except Exception:
+            # 单个仓库 README 拿不到很常见（无 README / 大小写不同），不影响整轮
+            pass
+        time.sleep(DISCOVER_SLEEP)
+    return list(dict.fromkeys(links)), status, "；".join(note)[:500]
+
+
+def discover_pipeline(conn):
+    """搜集一次并写库。返回 (found, added, status, note)。"""
+    started = int(time.time() * 1000)
+    log_id = conn.execute(
+        "INSERT INTO discover_log (started_at, status) VALUES (?, 'running')", (started,)
+    ).lastrowid
+    conn.commit()
+    links, status, note = [], "error", ""
+    try:
+        links, status, note = discover_once(conn)
+        cap = discover_daily_cap(conn)
+        blacklist = {r["url"] for r in conn.execute("SELECT url FROM source_blacklist")}
+        added = 0
+        for url in links:
+            if added >= cap:
+                break
+            if url in blacklist:
+                continue
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO sources (url, enabled, created_at, origin, discovered_at, status) "
+                "VALUES (?,1,?,'discover',?,'active')",
+                (url, started, started),
+            )
+            added += cur.rowcount
+        conn.execute(
+            "UPDATE discover_log SET finished_at=?, found=?, added=?, status=?, note=? WHERE id=?",
+            (int(time.time() * 1000), len(links), added, status, note, log_id),
+        )
+        conn.commit()
+        return len(links), added, status, note
+    except Exception as exc:
+        msg = "[discover] 搜集失败：%s" % exc
+        sys.stderr.write(msg + "\n")
+        conn.execute(
+            "UPDATE discover_log SET finished_at=?, status='error', note=? WHERE id=?",
+            (int(time.time() * 1000), msg[:500], log_id),
+        )
+        conn.commit()
+        return 0, 0, "error", msg[:500]
+
+
+def start_discover_async(conn):
+    if not DISCOVER_LOCK.acquire(blocking=False):
+        return False
+
+    def worker():
+        try:
+            discover_pipeline(conn)
+        finally:
+            DISCOVER_LOCK.release()
+
+    threading.Thread(target=worker, daemon=True).start()
+    return True
+
+
+def prune_stale_sources(conn, run_id):
+    """每轮检测收尾后：回写各源最近存活时间，淘汰连续 N 天颗粒无收的自动源。
+
+    淘汰只改状态不删行——界面「已淘汰」列表还能看到并「复用」。
+    """
+    now = int(time.time() * 1000)
+    # 本轮有存活结果的源（节点靠 nodes.source_id，普通代理靠 proxies.source_id）
+    conn.execute(
+        "UPDATE sources SET last_alive_at=? WHERE id IN ("
+        "SELECT n.source_id FROM node_results r JOIN nodes n ON n.id=r.node_id "
+        "WHERE r.run_id=? AND r.alive=1 AND n.source_id>0 "
+        "UNION "
+        "SELECT p.source_id FROM run_results r JOIN proxies p ON p.id=r.proxy_id "
+        "WHERE r.run_id=? AND r.alive=1 AND p.source_id>0)",
+        (now, run_id, run_id),
+    )
+    cutoff = now - discover_stale_days(conn) * 24 * 3600 * 1000
+    rows = conn.execute(
+        "SELECT id, url FROM sources WHERE origin='discover' AND status='active' "
+        "AND COALESCE(last_alive_at, discovered_at, created_at) < ?",
+        (cutoff,),
+    ).fetchall()
+    for row in rows:
+        conn.execute("UPDATE sources SET status='pruned', enabled=0 WHERE id=?", (row["id"],))
+        conn.execute(
+            "INSERT OR IGNORE INTO source_blacklist (url, created_at, reason) VALUES (?,?,?)",
+            (row["url"], now, "连续 %d 天无可用节点" % discover_stale_days(conn)),
+        )
+    if rows:
+        conn.execute(
+            "INSERT INTO discover_log (started_at, finished_at, pruned, status, note) "
+            "VALUES (?,?,?, 'ok', ?)",
+            (now, now, len(rows), "淘汰 %d 个长期无存活的自动源" % len(rows)),
+        )
+    conn.commit()
+    return len(rows)
+
+
+def restore_source(conn, sid):
+    """复用已淘汰的自动源：移出黑名单、恢复启用、重置存活宽限期。"""
+    row = conn.execute(
+        "SELECT url FROM sources WHERE id=? AND origin='discover' AND status='pruned'", (sid,)
+    ).fetchone()
+    if not row:
+        return False
+    now = int(time.time() * 1000)
+    conn.execute("DELETE FROM source_blacklist WHERE url=?", (row["url"],))
+    conn.execute(
+        "UPDATE sources SET status='active', enabled=1, last_alive_at=? WHERE id=?", (now, sid)
+    )
+    conn.commit()
+    return True
+
+
 def scheduler(conn):
     while True:
         try:
@@ -1186,6 +1467,11 @@ def scheduler(conn):
             if clean_due:
                 cleanup_all(conn, allow_vacuum=not RUN_LOCK.locked())
                 set_setting(conn, "last_cleanup_at", str(now_ms))
+
+            # 每日 GitHub 搜集：到点且今天没跑过就起一个后台线程，不堵检测调度
+            if discover_due(conn):
+                set_setting(conn, "last_discover_day", datetime.now().strftime("%Y-%m-%d"))
+                start_discover_async(conn)
 
             # 调度基准 = 上一轮结束时间；last 缺失/非法就立刻补跑一轮
             interval_ms = run_interval_min(conn) * 60000
@@ -1456,6 +1742,16 @@ class Handler(BaseHTTPRequestHandler):
                     "timeoutMs": int(get_setting(self.conn, "timeout_ms", str(DEF_TIMEOUT_MS))),
                     "checkWorkers": int(get_setting(self.conn, "check_workers", str(DEF_WORKERS))),
                     "checkBatch": int(get_setting(self.conn, "check_batch", str(DEF_BATCH))),
+                    "discoverEnabled": discover_enabled(self.conn),
+                    "discoverTime": discover_time(self.conn),
+                    "discoverDailyCap": discover_daily_cap(self.conn),
+                    "discoverStaleDays": discover_stale_days(self.conn),
+                    "lastDiscover": dict(row) if (row := self.conn.execute(
+                        "SELECT * FROM discover_log WHERE status<>'running' ORDER BY id DESC LIMIT 1"
+                    ).fetchone()) else None,
+                    "prunedCount": self.conn.execute(
+                        "SELECT COUNT(*) c FROM sources WHERE origin='discover' AND status='pruned'"
+                    ).fetchone()["c"],
                     "summary": summary,
                     "now": int(time.time() * 1000),
                 }
@@ -1534,7 +1830,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"rows": rows})
 
         if path == "/api/sources":
-            rows = [dict(r) for r in self.conn.execute("SELECT id, url, enabled, created_at FROM sources ORDER BY id")]
+            rows = [dict(r) for r in self.conn.execute(
+                "SELECT id, url, enabled, created_at, origin, discovered_at, last_alive_at, status "
+                "FROM sources ORDER BY id"
+            )]
             return self._json({"rows": rows})
 
         return self._json({"error": "not found"}, 404)
@@ -1575,6 +1874,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/run-now":
             ok = start_run_async(self.conn, "manual")
             return self._json({"ok": ok, "message": "已开始检测" if ok else "已有任务在跑"})
+
+        if path == "/api/discover-now":
+            ok = start_discover_async(self.conn)
+            return self._json({"ok": ok, "message": "已开始搜集" if ok else "正在搜集，请稍候"})
 
         if path == "/api/stop":
             ev = RUNNING.get("stop")
@@ -1620,6 +1923,21 @@ class Handler(BaseHTTPRequestHandler):
             self.conn.commit()
             return self._json({"ok": True, "added": added, "total": len(urls)})
 
+        if path == "/api/sources/toggle":
+            body = self._body()
+            sid, enabled = int(body.get("id") or 0), 1 if body.get("enabled") else 0
+            cur = self.conn.execute(
+                "UPDATE sources SET enabled=? WHERE id=? AND origin='discover' AND status='active'",
+                (enabled, sid),
+            )
+            self.conn.commit()
+            return self._json({"ok": bool(cur.rowcount)})
+
+        if path == "/api/sources/restore":
+            body = self._body()
+            ok = restore_source(self.conn, int(body.get("id") or 0))
+            return self._json({"ok": ok, "message": "已复用，重新开始计时" if ok else "源不存在或未被淘汰"})
+
         if path == "/api/settings":
             body = self._body()
             if "timeoutMs" in body:
@@ -1630,6 +1948,21 @@ class Handler(BaseHTTPRequestHandler):
                 set_setting(self.conn, "check_workers", str(min(200, max(5, int(body["checkWorkers"])))))
             if "checkBatch" in body:
                 set_setting(self.conn, "check_batch", str(min(1000, max(50, int(body["checkBatch"])))))
+            if "discoverEnabled" in body:
+                on = str(body["discoverEnabled"]).lower() in ("1", "true", "on", "yes")
+                set_setting(self.conn, "discover_enabled", "1" if on else "0")
+            if "discoverTime" in body:
+                v = str(body["discoverTime"]).strip()
+                set_setting(self.conn, "discover_time", v if DISCOVER_TIME_RE.match(v) else "03:30")
+            for key, store_key, cap, default in (
+                ("discoverDailyCap", "discover_daily_cap", 50, 10),
+                ("discoverStaleDays", "discover_stale_days", 60, 7),
+            ):
+                if key in body:
+                    try:
+                        set_setting(self.conn, store_key, str(min(cap, max(1, int(body[key])))))
+                    except (TypeError, ValueError, OverflowError):
+                        set_setting(self.conn, store_key, str(default))
             return self._json({"ok": True})
 
         if path == "/api/password":
@@ -1665,6 +1998,15 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(url.query)
         sid = int(qs.get("id", ["0"])[0] or 0)
         if sid:
+            row = self.conn.execute(
+                "SELECT url, origin FROM sources WHERE id=?", (sid,)
+            ).fetchone()
+            if row and row["origin"] == "discover":
+                # 自动源被手删就拉黑：明天搜到同一链接也不会再加回来
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO source_blacklist (url, created_at, reason) VALUES (?,?,?)",
+                    (row["url"], int(time.time() * 1000), "手动删除自动源"),
+                )
             self.conn.execute("DELETE FROM sources WHERE id=?", (sid,))
             self.conn.commit()
         return self._json({"ok": True})

@@ -36,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.1.5"
+VERSION = "2.1.6"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -593,10 +593,18 @@ def write_summary(conn, run_id):
     conn.execute("DELETE FROM run_summary WHERE run_id=?", (run_id,))
     conn.execute(
         "INSERT OR REPLACE INTO run_summary (run_id, country_code, country, proto, alive, cnt) "
-        "SELECT ?, COALESCE(g.country_code,'UNKNOWN'), MIN(COALESCE(g.country,'未知')), p.proto, r.alive, COUNT(*) "
-        "FROM run_results r JOIN proxies p ON p.id=r.proxy_id LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
-        "WHERE r.run_id=? GROUP BY COALESCE(g.country_code,'UNKNOWN'), p.proto, r.alive",
-        (run_id, run_id),
+        "SELECT ?, cc, country, proto, alive, SUM(cnt) FROM ("
+        "  SELECT COALESCE(g.country_code,'UNKNOWN') AS cc, MIN(COALESCE(g.country,'未知')) AS country, "
+        "         p.proto AS proto, r.alive AS alive, COUNT(*) AS cnt "
+        "  FROM run_results r JOIN proxies p ON p.id=r.proxy_id LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
+        "  WHERE r.run_id=? GROUP BY COALESCE(g.country_code,'UNKNOWN'), p.proto, r.alive "
+        "  UNION ALL "
+        "  SELECT COALESCE(g.country_code,'UNKNOWN') AS cc, MIN(COALESCE(g.country,'未知')) AS country, "
+        "         n.proto AS proto, r.alive AS alive, COUNT(*) AS cnt "
+        "  FROM node_results r JOIN nodes n ON n.id=r.node_id LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
+        "  WHERE r.run_id=? GROUP BY COALESCE(g.country_code,'UNKNOWN'), n.proto, r.alive "
+        ") GROUP BY cc, country, proto, alive",
+        (run_id, run_id, run_id),
     )
     conn.commit()
 
@@ -606,15 +614,18 @@ def live_summary(conn, run_id):
     return [
         dict(r)
         for r in conn.execute(
-            "SELECT COALESCE(g.country_code,'UNKNOWN') AS country_code, "
-            "MIN(COALESCE(g.country,'未知')) AS country, p.proto AS proto, "
-            "r.alive AS alive, COUNT(*) AS cnt "
-            "FROM run_results r JOIN proxies p ON p.id=r.proxy_id "
-            "LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
-            "WHERE r.run_id=? "
-            "GROUP BY COALESCE(g.country_code,'UNKNOWN'), p.proto, r.alive "
-            "ORDER BY alive DESC, cnt DESC",
-            (run_id,),
+            "SELECT cc AS country_code, country, proto, alive, SUM(cnt) AS cnt FROM ("
+            "  SELECT COALESCE(g.country_code,'UNKNOWN') AS cc, MIN(COALESCE(g.country,'未知')) AS country, "
+            "         p.proto AS proto, r.alive AS alive, COUNT(*) AS cnt "
+            "  FROM run_results r JOIN proxies p ON p.id=r.proxy_id LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
+            "  WHERE r.run_id=? GROUP BY COALESCE(g.country_code,'UNKNOWN'), p.proto, r.alive "
+            "  UNION ALL "
+            "  SELECT COALESCE(g.country_code,'UNKNOWN') AS cc, MIN(COALESCE(g.country,'未知')) AS country, "
+            "         n.proto AS proto, r.alive AS alive, COUNT(*) AS cnt "
+            "  FROM node_results r JOIN nodes n ON n.id=r.node_id LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
+            "  WHERE r.run_id=? GROUP BY COALESCE(g.country_code,'UNKNOWN'), n.proto, r.alive "
+            ") GROUP BY cc, country, proto, alive ORDER BY alive DESC, cnt DESC",
+            (run_id, run_id),
         )
     ]
 
@@ -1188,6 +1199,20 @@ class Handler(BaseHTTPRequestHandler):
     def _subscription(self, path):
         nodes = subscription_nodes(self.conn)
         extra = {"X-Node-Count": str(len(nodes))}
+        # 诊断头：这几个数字让「订阅为空/只有普通代理」能在不登录的情况下定位，
+        # 分别为 源数 / 节点库总数 / 最近一轮节点存活数 / 最近一轮节点总数。
+        try:
+            src = self.conn.execute("SELECT COUNT(*) c FROM sources WHERE enabled=1").fetchone()["c"]
+            total_nodes = self.conn.execute("SELECT COUNT(*) c FROM nodes").fetchone()["c"]
+            nrow = self.conn.execute(
+                "SELECT SUM(alive) a, COUNT(*) c FROM node_results WHERE run_id=("
+                "SELECT run_id FROM node_results ORDER BY run_id DESC LIMIT 1)"
+            ).fetchone()
+            extra["X-Diag"] = "sources=%d nodes=%d alive=%d results=%d" % (
+                src, total_nodes, nrow["a"] or 0, nrow["c"] or 0,
+            )
+        except Exception:
+            pass
         if path in ("/sub/v2ray", "/sub/v2rayn"):
             body = export_v2ray(nodes)
             return self._send(

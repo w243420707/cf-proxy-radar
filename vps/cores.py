@@ -231,11 +231,14 @@ def _proxy_block(name, node):
         lines.append('    cipher: %s' % _yaml_quote(params.get("method") or "aes-256-cfb"))
         lines.append('    protocol: %s' % _yaml_quote(params.get("protocol") or "origin"))
         lines.append('    obfs: %s' % _yaml_quote(params.get("obfs") or "plain"))
-    if proto in ("vmess", "vless"):
+    # alterId / cipher 是 VMess 专用字段；VLESS 协议没有这两个字段，
+    # 一旦写进配置，mihomo 会判整个配置文件非法而拒绝启动，
+    # 导致这一批所有节点的 listener 都起不来（表现为全部"启动超时"）。
+    if proto == "vmess":
         lines.append('    alterId: %d' % int(params.get("aid") or 0))
         lines.append('    cipher: %s' % _yaml_quote(params.get("scy") or "auto"))
-        if params.get("flow"):
-            lines.append('    flow: %s' % _yaml_quote(params["flow"]))
+    if proto in ("vmess", "vless") and params.get("flow"):
+        lines.append('    flow: %s' % _yaml_quote(params["flow"]))
     if proto in ("vmess", "vless", "trojan"):
         network = params.get("network") or "tcp"
         lines.append('    network: %s' % network)
@@ -299,8 +302,10 @@ def _mihomo_config(nodes, base):
             '  - {name: "in%d", type: socks, listen: 127.0.0.1, port: %d, proxy: "n%d"}'
             % (i, base + i, i)
         )
-    head = ["log-level: silent", "mode: global", "proxies:"]
-    return "\n".join(head + blocks + ["listeners:"] + listeners + ['rules: ["MATCH,DIRECT"]', ""])
+    # listener 已用 proxy: 指定出口，不需要 global 模式（global 模式又没配全局
+    # proxy 时，部分内核版本会直接拒载）。用默认 rule 模式 + MATCH,DIRECT 最稳。
+    head = ["log-level: silent", "proxies:"]
+    return "\n".join(head + blocks + ["listeners:"] + listeners + ["rules:", "  - MATCH,DIRECT", ""])
 
 
 def _port_free(base, span):
@@ -323,9 +328,12 @@ def _pick_base(span):
     return PORT_BASE
 
 
-def _wait_ports(ports, deadline):
+def _wait_ports(ports, deadline, proc=None):
     for p in ports:
         while time.time() < deadline:
+            # 配置非法时 mihomo 会立刻退出，没必要空等满 deadline
+            if proc is not None and proc.poll() is not None:
+                return False
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.settimeout(0.4)
             try:
@@ -382,11 +390,79 @@ def sweep_stale():
         pass
 
 
+def _probe_chunk(chunk, results, offset, timeout, workers, mihomo, pp, depth=0):
+    """启动一个 mihomo 进程探完 chunk；若内核拒载整份配置，对半拆开重试。
+
+    这样某个节点字段非法只会被单独隔离，不会拖垮同批其它节点。
+    """
+    if not chunk:
+        return
+    os.makedirs(RUN_DIR, exist_ok=True)
+    base = _pick_base(len(chunk))
+    cfg_path = os.path.join(RUN_DIR, "mihomo-%d.yaml" % os.getpid())
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        f.write(_mihomo_config(chunk, base))
+
+    proc = None
+    log_path = os.path.join(RUN_DIR, "mihomo-launch.log")
+    try:
+        with open(log_path, "w", encoding="utf-8", errors="replace") as logf:
+            proc = subprocess.Popen(
+                [mihomo, "-f", cfg_path],
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        with open(PID_FILE, "w") as f:
+            f.write(str(proc.pid))
+        ports = [base + i for i in range(len(chunk))]
+        if not _wait_ports(ports, time.time() + 8, proc):
+            detail = ""
+            try:
+                detail = open(log_path, encoding="utf-8", errors="replace").read().strip()
+                detail = " ".join(detail.splitlines()[-3:])[:160]
+            except Exception:
+                pass
+            err = ("内核拒绝配置: " + detail) if detail else "mihomo 启动超时"
+            # 单节点还起不来，就是它自己的问题，不再拆
+            if len(chunk) == 1:
+                results[offset] = {"alive": False, "latency_ms": 0, "exit_ip": None, "error": err}
+                return
+            # 对半拆开各自重试：坏的那一半会继续拆到单节点，好的一半正常探活
+            mid = len(chunk) // 2
+            _stop(proc)
+            proc = None
+            _probe_chunk(chunk[:mid], results, offset, timeout, workers, mihomo, pp, depth + 1)
+            _probe_chunk(chunk[mid:], results, offset + mid, timeout, workers, mihomo, pp, depth + 1)
+            return
+
+        proxies = [{"id": i, "proto": "socks5", "host": "127.0.0.1", "port": base + i}
+                   for i in range(len(chunk))]
+        probed = pp.check_proxies_batch(proxies, timeout, workers=workers)
+        for i in range(len(chunk)):
+            results[offset + i] = probed.get(i) or {
+                "alive": False, "latency_ms": 0, "exit_ip": None, "error": "timeout"}
+    except Exception as exc:
+        for i in range(len(chunk)):
+            results[offset + i] = {"alive": False, "latency_ms": 0, "exit_ip": None, "error": str(exc)[:120]}
+    finally:
+        _stop(proc)
+        try:
+            os.remove(cfg_path)
+        except Exception:
+            pass
+        try:
+            os.remove(PID_FILE)
+        except Exception:
+            pass
+
+
 def probe_nodes(nodes, timeout=2.0, workers=80, batch=MAX_BATCH):
     """批量探测节点，返回与 nodes 等长的结果列表。
 
     每批启动一个 mihomo 进程，批内每节点一个 socks listener，
     再用 check_proxy 走真实 HTTP 请求拿延迟与出口 IP。
+    内核拒载整份配置时对半拆分重试，隔离坏节点。
     """
     results = [{"alive": False, "latency_ms": 0, "exit_ip": None, "error": "not checked"} for _ in nodes]
     mihomo = _bin("mihomo")
@@ -402,47 +478,7 @@ def probe_nodes(nodes, timeout=2.0, workers=80, batch=MAX_BATCH):
     os.makedirs(RUN_DIR, exist_ok=True)
     for start in range(0, len(nodes), batch):
         chunk = nodes[start:start + batch]
-        base = _pick_base(len(chunk))
-        cfg_path = os.path.join(RUN_DIR, "mihomo-%d.yaml" % os.getpid())
-        with open(cfg_path, "w", encoding="utf-8") as f:
-            f.write(_mihomo_config(chunk, base))
-
-        proc = None
-        try:
-            proc = subprocess.Popen(
-                [mihomo, "-f", cfg_path],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            with open(PID_FILE, "w") as f:
-                f.write(str(proc.pid))
-            ports = [base + i for i in range(len(chunk))]
-            if not _wait_ports(ports, time.time() + 8):
-                for i in range(len(chunk)):
-                    results[start + i] = {"alive": False, "latency_ms": 0, "exit_ip": None,
-                                          "error": "mihomo 启动超时"}
-                continue
-
-            proxies = [{"id": i, "proto": "socks5", "host": "127.0.0.1", "port": base + i}
-                       for i in range(len(chunk))]
-            probed = _pp.check_proxies_batch(proxies, timeout, workers=workers)
-            for i in range(len(chunk)):
-                results[start + i] = probed.get(i) or {
-                    "alive": False, "latency_ms": 0, "exit_ip": None, "error": "timeout"}
-        except Exception as exc:
-            for i in range(len(chunk)):
-                results[start + i] = {"alive": False, "latency_ms": 0, "exit_ip": None, "error": str(exc)[:120]}
-        finally:
-            _stop(proc)
-            try:
-                os.remove(cfg_path)
-            except Exception:
-                pass
-            try:
-                os.remove(PID_FILE)
-            except Exception:
-                pass
+        _probe_chunk(chunk, results, start, timeout, workers, mihomo, _pp)
     return results
 
 

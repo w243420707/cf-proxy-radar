@@ -36,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.1.6"
+VERSION = "2.1.7"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -1208,8 +1208,18 @@ class Handler(BaseHTTPRequestHandler):
                 "SELECT SUM(alive) a, COUNT(*) c FROM node_results WHERE run_id=("
                 "SELECT run_id FROM node_results ORDER BY run_id DESC LIMIT 1)"
             ).fetchone()
-            extra["X-Diag"] = "sources=%d nodes=%d alive=%d results=%d" % (
-                src, total_nodes, nrow["a"] or 0, nrow["c"] or 0,
+            errs = self.conn.execute(
+                "SELECT COALESCE(error,'none') e, COUNT(*) c FROM node_results WHERE run_id=("
+                "SELECT run_id FROM node_results ORDER BY run_id DESC LIMIT 1) "
+                "GROUP BY COALESCE(error,'none') ORDER BY c DESC LIMIT 3"
+            ).fetchall()
+            # HTTP 头只能放 ASCII，中文错误先转成安全字符
+            top = "; ".join(
+                "%s x%d" % ((r["e"] or "none").encode("ascii", "replace").decode()[:60], r["c"])
+                for r in errs
+            )
+            extra["X-Diag"] = "sources=%d nodes=%d alive=%d results=%d err=[%s]" % (
+                src, total_nodes, nrow["a"] or 0, nrow["c"] or 0, top,
             )
         except Exception:
             pass

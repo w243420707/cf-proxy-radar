@@ -115,6 +115,7 @@ tr:hover td{background:var(--surface-2)}
 .badge.socks5{color:#4fb477;border-color:#255039}
 .lat{font-family:var(--mono);font-size:12px}
 .lat.g{color:var(--ok)}.lat.y{color:var(--warn)}.lat.r{color:var(--bad)}
+.place{max-width:262px;overflow:hidden;text-overflow:ellipsis}
 .pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:10px;font-size:12.5px;color:var(--muted)}
 .empty{padding:26px 12px;text-align:center;color:var(--muted);font-size:13px}
 .seg{display:flex;gap:4px;border-bottom:1px solid var(--border);margin:18px 0 0}
@@ -138,7 +139,7 @@ LOGIN_HTML = (
     "<style>" + TOKENS + LOGIN_CSS + "</style></head><body><div class=\"wrap\">"
     '<div class="side"><div class="brand"><span class="dot"></span>代理池雷达</div>'
     '<div><div class="headline">每天扫一遍免费代理，<span>只留下真正能用的。</span></div>'
-    '<div class="meta" style="margin-top:18px">串行探测 · 3 秒超时 · 按出口地区归组</div></div>'
+    '<div class="meta" style="margin-top:18px">四协议并发探测 · 按出口地区归组</div></div>'
     '<div class="meta">VPS · SQLite · systemd · v__APP_VERSION__</div></div>'
     '<div class="form-side"><form class="card" id="f">'
     "<h1>管理登录</h1><p>仅授权账号可查看检测结果。</p>"
@@ -178,7 +179,7 @@ APP_BODY = r"""
   <main class="content">
     <section class="view" id="view-dashboard">
       <h1>仪表盘</h1>
-      <p class="sub">每天定时跑一轮，按出口 IP 归属国家归组。</p>
+      <p class="sub">每天定时跑一轮，按出口 IP 归属地（国家 / 省份 / 城市）归组。</p>
       <div class="card status">
         <div class="grow">
           <div class="line"><span id="runLine">尚未运行</span><span id="runPct" class="mono"></span></div>
@@ -210,6 +211,7 @@ APP_BODY = r"""
           <option value="socks5">SOCKS5</option>
         </select>
         <select id="country" style="min-width:150px"><option value="">全部地区</option></select>
+        <select id="region" class="hide" style="min-width:132px"><option value="">全部省份</option></select>
         <button id="exportBtn">导出全部</button>
       </div>
       <div class="tbl-wrap">
@@ -255,7 +257,7 @@ APP_BODY = r"""
 """
 
 APP_JS = r"""
-var S={runId:0,page:1,size:50,country:'',total:0,summary:[],view:'dashboard',active:null};
+var S={runId:0,page:1,size:50,country:'',region:'',total:0,summary:[],view:'dashboard',active:null};
 function el(id){return document.getElementById(id);}
 function api(p,o){
   return fetch(p,Object.assign({credentials:'include'},o||{})).then(function(r){
@@ -265,8 +267,64 @@ function api(p,o){
 }
 function toast(t){var x=el('toast');x.textContent=t;x.classList.add('on');setTimeout(function(){x.classList.remove('on');},1600);}
 function fmt(ts){if(!ts)return '—';var d=new Date(ts);return d.toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});}
-function flag(cc){if(!cc||cc==='UNKNOWN'||cc.length!==2)return '🌐';return String.fromCodePoint(0x1F1E6+cc.charCodeAt(0)-65,0x1F1E6+cc.charCodeAt(1)-65);}
+function flag(cc){if(!cc||cc==='UNKNOWN'||cc.length!==2)return '🌐';if(cc==='TW')return '🇨🇳';return String.fromCodePoint(0x1F1E6+cc.charCodeAt(0)-65,0x1F1E6+cc.charCodeAt(1)-65);}
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
+
+/* ---- 地名本地化：ip-api 只给英文，界面按中文习惯显示；查不到就原样显示 ---- */
+var CC_ZH={CN:'中国',HK:'中国香港',MO:'中国澳门',TW:'中国台湾',US:'美国',CA:'加拿大',MX:'墨西哥',BR:'巴西',AR:'阿根廷',CL:'智利',CO:'哥伦比亚',PE:'秘鲁',GB:'英国',IE:'爱尔兰',DE:'德国',FR:'法国',NL:'荷兰',BE:'比利时',LU:'卢森堡',CH:'瑞士',AT:'奥地利',IT:'意大利',ES:'西班牙',PT:'葡萄牙',GR:'希腊',PL:'波兰',CZ:'捷克',SK:'斯洛伐克',HU:'匈牙利',RO:'罗马尼亚',BG:'保加利亚',RS:'塞尔维亚',HR:'克罗地亚',SI:'斯洛文尼亚',UA:'乌克兰',BY:'白俄罗斯',RU:'俄罗斯',SE:'瑞典',NO:'挪威',DK:'丹麦',FI:'芬兰',IS:'冰岛',EE:'爱沙尼亚',LV:'拉脱维亚',LT:'立陶宛',TR:'土耳其',IL:'以色列',AE:'阿联酋',SA:'沙特阿拉伯',QA:'卡塔尔',KW:'科威特',IR:'伊朗',IQ:'伊拉克',EG:'埃及',ZA:'南非',NG:'尼日利亚',KE:'肯尼亚',MA:'摩洛哥',JP:'日本',KR:'韩国',SG:'新加坡',MY:'马来西亚',TH:'泰国',VN:'越南',PH:'菲律宾',ID:'印度尼西亚',IN:'印度',PK:'巴基斯坦',BD:'孟加拉国',LK:'斯里兰卡',NP:'尼泊尔',KH:'柬埔寨',LA:'老挝',MM:'缅甸',MN:'蒙古',KZ:'哈萨克斯坦',AU:'澳大利亚',NZ:'新西兰',UNKNOWN:'未知'};
+var REGION_ZH={beijing:'北京',tianjin:'天津',hebei:'河北',shanxi:'山西',neimenggu:'内蒙古',innermongolia:'内蒙古',liaoning:'辽宁',jilin:'吉林',heilongjiang:'黑龙江',shanghai:'上海',jiangsu:'江苏',zhejiang:'浙江',anhui:'安徽',fujian:'福建',jiangxi:'江西',shandong:'山东',henan:'河南',hubei:'湖北',hunan:'湖南',guangdong:'广东',guangxi:'广西',hainan:'海南',chongqing:'重庆',sichuan:'四川',guizhou:'贵州',yunnan:'云南',tibet:'西藏',xizang:'西藏',shaanxi:'陕西',gansu:'甘肃',qinghai:'青海',ningxia:'宁夏',xinjiang:'新疆',hongkong:'香港',macau:'澳门',macao:'澳门',taiwan:'台湾'};
+var CITY_ZH={beijing:'北京',shanghai:'上海',guangzhou:'广州',shenzhen:'深圳',hangzhou:'杭州',nanjing:'南京',suzhou:'苏州',wuxi:'无锡',changzhou:'常州',nantong:'南通',xuzhou:'徐州',yangzhou:'扬州',zhenjiang:'镇江',yancheng:'盐城',taizhou:'台州',ningbo:'宁波',wenzhou:'温州',shaoxing:'绍兴',jiaxing:'嘉兴',jinhua:'金华',huzhou:'湖州',zhoushan:'舟山',hefei:'合肥',wuhu:'芜湖',bengbu:'蚌埠',anqing:'安庆',fuyang:'阜阳',fuzhou:'福州',xiamen:'厦门',quanzhou:'泉州',zhangzhou:'漳州',putian:'莆田',nanping:'南平',longyan:'龙岩',sanming:'三明',ningde:'宁德',nanchang:'南昌',ganzhou:'赣州',jiujiang:'九江',yichun:'宜春',shangrao:'上饶',jingdezhen:'景德镇',pingxiang:'萍乡',xinyu:'新余',yingtan:'鹰潭',jian:'吉安',wuhan:'武汉',yichang:'宜昌',xiangyang:'襄阳',huangshi:'黄石',shiyan:'十堰',jingzhou:'荆州',xiaogan:'孝感',huanggang:'黄冈',changsha:'长沙',zhuzhou:'株洲',xiangtan:'湘潭',hengyang:'衡阳',yueyang:'岳阳',changde:'常德',chenzhou:'郴州',shaoyang:'邵阳',huaihua:'怀化',yiyang:'益阳',loudi:'娄底',zhangjiajie:'张家界',zhengzhou:'郑州',luoyang:'洛阳',kaifeng:'开封',xinxiang:'新乡',anyang:'安阳',jiaozuo:'焦作',pingdingshan:'平顶山',nanyang:'南阳',xuchang:'许昌',zhoukou:'周口',shangqiu:'商丘',zhumadian:'驻马店',sanmenxia:'三门峡',puyang:'濮阳',hebi:'鹤壁',jinan:'济南',qingdao:'青岛',yantai:'烟台',weifang:'潍坊',zibo:'淄博',weihai:'威海',linyi:'临沂',jining:'济宁',taian:'泰安',dezhou:'德州',liaocheng:'聊城',heze:'菏泽',binzhou:'滨州',zaozhuang:'枣庄',dongying:'东营',rizhao:'日照',shijiazhuang:'石家庄',tangshan:'唐山',baoding:'保定',handan:'邯郸',xingtai:'邢台',cangzhou:'沧州',langfang:'廊坊',qinhuangdao:'秦皇岛',zhangjiakou:'张家口',chengde:'承德',hengshui:'衡水',taiyuan:'太原',datong:'大同',linfen:'临汾',yuncheng:'运城',changzhi:'长治',jincheng:'晋城',jinzhong:'晋中',xinzhou:'忻州',lvliang:'吕梁',shenyang:'沈阳',dalian:'大连',anshan:'鞍山',fushun:'抚顺',benxi:'本溪',dandong:'丹东',jinzhou:'锦州',yingkou:'营口',panjin:'盘锦',huludao:'葫芦岛',changchun:'长春',jilin:'吉林',siping:'四平',tonghua:'通化',yanbian:'延边',harbin:'哈尔滨',qiqihar:'齐齐哈尔',daqing:'大庆',mudanjiang:'牡丹江',jiamusi:'佳木斯',xian:'西安',xianyang:'咸阳',baoji:'宝鸡',weinan:'渭南',yanan:'延安',hanzhong:'汉中',yulin:'榆林',ankang:'安康',shangluo:'商洛',tongchuan:'铜川',lanzhou:'兰州',tianshui:'天水',jiuquan:'酒泉',zhangye:'张掖',wuwei:'武威',xining:'西宁',yinchuan:'银川',shizuishan:'石嘴山',wuzhong:'吴忠',guyuan:'固原',urumqi:'乌鲁木齐',karamay:'克拉玛依',kashgar:'喀什',korla:'库尔勒',shihezi:'石河子',lhasa:'拉萨',haikou:'海口',sanya:'三亚',chengdu:'成都',mianyang:'绵阳',deyang:'德阳',nanchong:'南充',yibin:'宜宾',luzhou:'泸州',dazhou:'达州',leshan:'乐山',zigong:'自贡',xichang:'西昌',chongqing:'重庆',guiyang:'贵阳',zunyi:'遵义',liupanshui:'六盘水',anshun:'安顺',kunming:'昆明',qujing:'曲靖',dali:'大理',lijiang:'丽江',yuxi:'玉溪',nanning:'南宁',guilin:'桂林',liuzhou:'柳州',beihai:'北海',wuzhou:'梧州',qinzhou:'钦州',dongguan:'东莞',foshan:'佛山',zhuhai:'珠海',huizhou:'惠州',zhongshan:'中山',jiangmen:'江门',shantou:'汕头',zhanjiang:'湛江',maoming:'茂名',zhaoqing:'肇庆',chaozhou:'潮州',jieyang:'揭阳',shanwei:'汕尾',heyuan:'河源',yangjiang:'阳江',qingyuan:'清远',shaoguan:'韶关',meizhou:'梅州',yunfu:'云浮',hohhot:'呼和浩特',baotou:'包头',ordos:'鄂尔多斯',chifeng:'赤峰',tongliao:'通辽',hulunbuir:'呼伦贝尔',hongkong:'香港',macau:'澳门',taipei:'台北'};
+// 同名不同地：只有指定省份时才用带省份的译名（苏州/宿州、福州/抚州、台州/泰州、榆林/玉林、宜春/伊春）
+var CITY_ZH_CTX={'anhui|suzhou':'宿州','jiangxi|fuzhou':'抚州','jiangsu|taizhou':'泰州','guangxi|yulin':'玉林','heilongjiang|yichun':'伊春'};
+/* 海外州 / 省 / 都道府县：ip-api 给的是英文，这里按中文习惯写；查不到就保留原文，不乱翻 */
+var REGION_ZH_W={
+alabama:'阿拉巴马',alaska:'阿拉斯加',arizona:'亚利桑那',arkansas:'阿肯色',california:'加利福尼亚',colorado:'科罗拉多',connecticut:'康涅狄格',delaware:'特拉华',florida:'佛罗里达',georgia:'佐治亚',hawaii:'夏威夷',idaho:'爱达荷',illinois:'伊利诺伊',indiana:'印第安纳',iowa:'艾奥瓦',kansas:'堪萨斯',kentucky:'肯塔基',louisiana:'路易斯安那',maine:'缅因',maryland:'马里兰',massachusetts:'马萨诸塞',michigan:'密歇根',minnesota:'明尼苏达',mississippi:'密西西比',missouri:'密苏里',montana:'蒙大拿',nebraska:'内布拉斯加',nevada:'内华达',newhampshire:'新罕布什尔',newjersey:'新泽西',newmexico:'新墨西哥',newyork:'纽约',northcarolina:'北卡罗来纳',northdakota:'北达科他',ohio:'俄亥俄',oklahoma:'俄克拉何马',oregon:'俄勒冈',pennsylvania:'宾夕法尼亚',rhodeisland:'罗得岛',southcarolina:'南卡罗来纳',southdakota:'南达科他',tennessee:'田纳西',texas:'得克萨斯',utah:'犹他',vermont:'佛蒙特',virginia:'弗吉尼亚',washington:'华盛顿',westvirginia:'西弗吉尼亚',wisconsin:'威斯康星',wyoming:'怀俄明',districtofcolumbia:'华盛顿特区',
+tokyo:'东京',osaka:'大阪',kyoto:'京都',hokkaido:'北海道',aichi:'爱知',kanagawa:'神奈川',saitama:'埼玉',chiba:'千叶',hyogo:'兵库',fukuoka:'福冈',shizuoka:'静冈',ibaraki:'茨城',gunma:'群马',tochigi:'栃木',yamanashi:'山梨',nagano:'长野',niigata:'新潟',toyama:'富山',ishikawa:'石川',fukui:'福井',gifu:'岐阜',mie:'三重',shiga:'滋贺',nara:'奈良',wakayama:'和歌山',okayama:'冈山',hiroshima:'广岛',yamaguchi:'山口',tokushima:'德岛',kagawa:'香川',ehime:'爱媛',kochi:'高知',saga:'佐贺',nagasaki:'长崎',kumamoto:'熊本',oita:'大分',miyazaki:'宫崎',kagoshima:'鹿儿岛',okinawa:'冲绳',aomori:'青森',iwate:'岩手',miyagi:'宫城',akita:'秋田',yamagata:'山形',fukushima:'福岛',
+ontario:'安大略',quebec:'魁北克',britishcolumbia:'不列颠哥伦比亚',alberta:'艾伯塔',manitoba:'马尼托巴',saskatchewan:'萨斯喀彻温',novascotia:'新斯科舍',newbrunswick:'新不伦瑞克',newfoundlandandlabrador:'纽芬兰与拉布拉多',princeedwardisland:'爱德华王子岛',yukon:'育空',northwestterritories:'西北地区',nunavut:'努纳武特',
+bavaria:'巴伐利亚',bayern:'巴伐利亚',hessen:'黑森',nordrheinwestfalen:'北莱茵-威斯特法伦',northrhinewestphalia:'北莱茵-威斯特法伦',badenwurttemberg:'巴登-符腾堡',badenwrttemberg:'巴登-符腾堡',lowersaxony:'下萨克森',niedersachsen:'下萨克森',rhinelandpalatinate:'莱茵兰-普法尔茨',rheinlandpfalz:'莱茵兰-普法尔茨',sachsen:'萨克森',saxony:'萨克森',thuringen:'图林根',brandenburg:'勃兰登堡',schleswigholstein:'石勒苏益格-荷尔斯泰因',saarland:'萨尔',mecklenburgvorpommern:'梅克伦堡-前波美拉尼亚',sachsenanhalt:'萨克森-安哈尔特',
+england:'英格兰',scotland:'苏格兰',wales:'威尔士',northernireland:'北爱尔兰',greaterlondon:'大伦敦',
+iledefrance:'法兰西岛',ledefrance:'法兰西岛',provencealpescotedazur:'普罗旺斯-阿尔卑斯-蓝色海岸',auvergnerhonealpes:'奥弗涅-罗讷-阿尔卑斯',nouvelleaquitaine:'新阿基坦',occitanie:'奥克西塔尼',hautsdefrance:'上法兰西',grandest:'大东部',
+newsouthwales:'新南威尔士',victoria:'维多利亚',queensland:'昆士兰',westernaustralia:'西澳大利亚',southaustralia:'南澳大利亚',tasmania:'塔斯马尼亚',australiancapitalterritory:'澳大利亚首都领地',northernterritory:'北领地',
+seoul:'首尔',gyeonggi:'京畿',busan:'釜山',incheon:'仁川',daegu:'大邱',daejeon:'大田',gwangju:'光州',ulsan:'蔚山',gangwon:'江原',chungcheong:'忠清',jeolla:'全罗',gyeongsang:'庆尚',jeju:'济州',
+singapore:'新加坡',moscow:'莫斯科',saopaulo:'圣保罗',hanoi:'河内',bangkok:'曼谷',dubai:'迪拜',delhi:'德里'
+};
+/* 海外常见城市 */
+var CITY_ZH_W={
+newyork:'纽约',losangeles:'洛杉矶',sanfrancisco:'旧金山',sanjose:'圣何塞',seattle:'西雅图',chicago:'芝加哥',houston:'休斯敦',dallas:'达拉斯',miami:'迈阿密',boston:'波士顿',atlanta:'亚特兰大',denver:'丹佛',phoenix:'菲尼克斯',philadelphia:'费城',sandiego:'圣迭戈',lasvegas:'拉斯维加斯',portland:'波特兰',austin:'奥斯汀',mountainview:'山景城',paloalto:'帕洛阿尔托',santaclara:'圣克拉拉',ashburn:'阿什本',
+london:'伦敦',manchester:'曼彻斯特',birmingham:'伯明翰',paris:'巴黎',berlin:'柏林',frankfurt:'法兰克福',munich:'慕尼黑',hamburg:'汉堡',amsterdam:'阿姆斯特丹',rotterdam:'鹿特丹',brussels:'布鲁塞尔',vienna:'维也纳',zurich:'苏黎世',geneva:'日内瓦',milan:'米兰',rome:'罗马',madrid:'马德里',barcelona:'巴塞罗那',lisbon:'里斯本',warsaw:'华沙',prague:'布拉格',budapest:'布达佩斯',saintpetersburg:'圣彼得堡',istanbul:'伊斯坦布尔',stockholm:'斯德哥尔摩',oslo:'奥斯陆',copenhagen:'哥本哈根',helsinki:'赫尔辛基',dublin:'都柏林',kyiv:'基辅',
+toronto:'多伦多',vancouver:'温哥华',montreal:'蒙特利尔',ottawa:'渥太华',calgary:'卡尔加里',sydney:'悉尼',melbourne:'墨尔本',brisbane:'布里斯班',perth:'珀斯',auckland:'奥克兰',
+tokyo:'东京',osaka:'大阪',kyoto:'京都',yokohama:'横滨',nagoya:'名古屋',kobe:'神户',fukuoka:'福冈',sapporo:'札幌',sendai:'仙台',seoul:'首尔',busan:'釜山',incheon:'仁川',
+singapore:'新加坡',bangkok:'曼谷',hanoi:'河内',hochiminhcity:'胡志明市',jakarta:'雅加达',kualalumpur:'吉隆坡',manila:'马尼拉',mumbai:'孟买',newdelhi:'新德里',bangalore:'班加罗尔',chennai:'金奈',hyderabad:'海得拉巴',dubai:'迪拜',abudhabi:'阿布扎比',telaviv:'特拉维夫',johannesburg:'约翰内斯堡',capetown:'开普敦',saopaulo:'圣保罗',riodejaneiro:'里约热内卢',buenosaires:'布宜诺斯艾利斯',mexicocity:'墨西哥城',santiago:'圣地亚哥',lima:'利马',bogota:'波哥大',moscow:'莫斯科'
+};
+function key(s){return String(s||'').toLowerCase().replace(/[^a-z]/g,'');}
+function ccZh(cc,name){return CC_ZH[cc]||name||'未知';}
+function regionZh(cc,region){
+  if(!region)return '';
+  var k=key(region);
+  return REGION_ZH[k]||REGION_ZH_W[k]||region;
+}
+function cityZh(cc,region,city){
+  if(!city)return '';
+  var rk=key(region),ck=key(city);
+  return CITY_ZH_CTX[rk+'|'+ck]||CITY_ZH[ck]||CITY_ZH_W[ck]||city;
+}
+// 表格里的「区域」：能中文化的都中文化；中国只显示 省 · 市，其它国家显示 国家 · 州 · 城市
+function placeOf(r){
+  var cc=String(r.country_code||'').toUpperCase();
+  if(cc==='HK'||cc==='MO'||cc==='TW')return ccZh(cc,r.country);   // 港澳台只到地区，区名没有参考价值
+  var out=[];
+  function add(x){if(x&&out.indexOf(x)<0)out.push(x);}
+  if(cc!=='CN')add(ccZh(cc,r.country));
+  add(regionZh(cc,r.region));
+  add(cityZh(cc,r.region,r.city));
+  if(!out.length)add(ccZh(cc,r.country));
+  return out.join(' · ');
+}
+// 悬停看原始英文名 + 运营商：中文名万一翻得不对，这里能对照
+function placeTip(r){
+  var cc=String(r.country_code||'').toUpperCase();
+  return [ccZh(cc,r.country),r.region,r.city,r.isp].filter(Boolean).join(' · ');
+}
 
 function parseHash(){
   var h=location.hash.replace(/^#\/?/,'');
@@ -293,8 +351,9 @@ function renderRoute(){
   });
   if(r.view==='dashboard')loadState();
   if(r.view==='proxies'){
-    if(r.qs.country!==undefined){S.country=r.qs.country;S.page=1;}
-    loadState().then(function(){el('country').value=S.country;loadProxies();});
+    if(r.qs.country!==undefined){S.country=r.qs.country;S.region='';S.page=1;}
+    if(r.qs.region!==undefined){S.region=r.qs.region;S.page=1;}
+    loadState().then(function(){el('country').value=S.country;loadRegions().then(loadProxies);});
   }
   if(r.view==='settings'){loadSources();loadRuns();loadState();}
 }
@@ -359,8 +418,8 @@ function renderCountries(){
   list.forEach(function(c){
     var d=document.createElement('div');d.className='cc';
     var parts=Object.keys(c.protos).map(function(p){return p+' '+c.protos[p];}).join(' · ');
-    d.innerHTML='<button class="url" title="打开纯文本订阅">URL</button>'
-      +'<div class="top"><span>'+flag(c.cc)+'</span><span>'+esc(c.country)+'</span></div>'
+    d.innerHTML='<button class="url" title="打开纯文本订阅">订阅</button>'
+      +'<div class="top"><span>'+flag(c.cc)+'</span><span>'+esc(ccZh(c.cc,c.country))+'</span></div>'
       +'<div class="n">'+c.alive+'</div><div class="sub2">'+esc(parts)+'</div>';
     d.onclick=function(){go('proxies',{country:c.cc});};
     d.querySelector('.url').onclick=function(ev){ev.stopPropagation();window.open('/'+c.cc+'.txt','_blank');};
@@ -372,15 +431,38 @@ function renderCountryOptions(){
   var sel=el('country');var cur=S.country||'';
   sel.innerHTML='<option value="">全部地区</option>';
   aggCountries().forEach(function(c){
-    var o=document.createElement('option');o.value=c.cc;o.textContent=flag(c.cc)+' '+c.country+' ('+c.alive+')';
+    var o=document.createElement('option');o.value=c.cc;o.textContent=flag(c.cc)+' '+ccZh(c.cc,c.country)+' ('+c.alive+')';
     sel.appendChild(o);
   });
   sel.value=cur;
 }
 
+// 省份下拉：只有选了具体国家、且这一轮确实有省/州数据时才出现
+function loadRegions(){
+  var sel=el('region'),cc=S.country||'';
+  var reset=function(){sel.innerHTML='<option value="">全部省份</option>';sel.classList.add('hide');S.region='';};
+  if(!cc||cc==='HK'||cc==='MO'||cc==='TW'){reset();return Promise.resolve();}
+  return api('/api/regions?run='+S.runId+'&country='+encodeURIComponent(cc)).then(function(d){
+    var rows=d.rows||[];
+    if(!rows.length){reset();return;}
+    var head=cc==='CN'?'全部省份':'全部州/省';
+    sel.innerHTML='<option value="">'+head+'</option>';
+    rows.forEach(function(x){
+      var o=document.createElement('option');
+      o.value=x.region;o.textContent=regionZh(cc,x.region)+' ('+x.cnt+')';
+      sel.appendChild(o);
+    });
+    sel.classList.remove('hide');
+    var keep=rows.some(function(x){return x.region===S.region;});
+    if(!keep)S.region='';
+    sel.value=S.region||'';
+  });
+}
+
 function loadProxies(){
   var qs='?run='+S.runId+'&page='+S.page+'&size='+S.size;
   if(S.country)qs+='&country='+encodeURIComponent(S.country);
+  if(S.region)qs+='&region='+encodeURIComponent(S.region);
   var pr=el('proto').value,q=el('q').value.trim();
   if(pr)qs+='&proto='+pr;
   if(q)qs+='&q='+encodeURIComponent(q);
@@ -397,7 +479,7 @@ function loadProxies(){
       var addr=r.host+':'+r.port;
       tr.innerHTML='<td><span class="badge '+r.proto+'">'+r.proto.toUpperCase()+'</span></td>'
         +'<td class="mono">'+esc(addr)+'</td>'
-        +'<td>'+flag(r.country_code)+' '+esc(r.country)+'</td>'
+        +'<td class="place" title="'+esc(placeTip(r))+'">'+flag(r.country_code)+' '+esc(placeOf(r))+'</td>'
         +'<td class="lat '+cls+'">'+lat+' ms</td>'
         +'<td class="mono muted">'+esc(r.exit_ip||'—')+'</td>'
         +'<td><button class="ghost" data-copy="'+esc(r.proto+'://'+auth+addr)+'">复制</button></td>';
@@ -461,12 +543,13 @@ Array.prototype.forEach.call(document.querySelectorAll('.seg button'),function(b
   };
 });
 el('runBtn').onclick=function(){api('/api/run-now',{method:'POST'}).then(function(d){toast(d.message||'已排队');loadState();});};
-el('refreshBtn').onclick=function(){loadState().then(function(){if(S.view==='proxies')loadProxies();});};
+el('refreshBtn').onclick=function(){loadState().then(function(){if(S.view==='proxies')loadRegions().then(loadProxies);});};
 el('prev').onclick=function(){if(S.page>1){S.page--;loadProxies();}};
 el('next').onclick=function(){S.page++;loadProxies();};
 el('q').oninput=(function(){var t;return function(){clearTimeout(t);t=setTimeout(function(){S.page=1;loadProxies();},300);};})();
 el('proto').onchange=function(){S.page=1;loadProxies();};
-el('country').onchange=function(){S.country=el('country').value;S.page=1;loadProxies();};
+el('country').onchange=function(){S.country=el('country').value;S.region='';S.page=1;loadRegions().then(loadProxies);};
+el('region').onchange=function(){S.region=el('region').value;S.page=1;loadProxies();};
 el('exportBtn').onclick=function(){window.open('/all.txt','_blank');};
 el('srcAdd').onclick=function(){
   var u=el('srcUrl').value.trim();if(!u)return;

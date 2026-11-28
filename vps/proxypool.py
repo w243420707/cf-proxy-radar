@@ -31,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.0.6"
+VERSION = "2.0.7"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -114,6 +114,8 @@ def init_db(conn):
           ip TEXT PRIMARY KEY,
           country_code TEXT NOT NULL DEFAULT 'UNKNOWN',
           country TEXT NOT NULL DEFAULT '未知',
+          region TEXT,
+          city TEXT,
           isp TEXT NOT NULL DEFAULT '',
           updated_at INTEGER NOT NULL
         );
@@ -138,6 +140,12 @@ def init_db(conn):
         # 心跳：每推进一批就写一次，用来判断一轮是不是已经死了
         conn.execute("ALTER TABLE runs ADD COLUMN updated_at INTEGER")
         conn.execute("UPDATE runs SET updated_at = COALESCE(finished_at, started_at) WHERE updated_at IS NULL")
+    # 省/市：老库补列。故意留空（NULL）而不是默认 ''——NULL 表示「这行还没按新字段查过」，
+    # geo_lookup 会把它当成未命中重新查一次，顺手把历史缓存回填成带省份城市的版本。
+    gcols = {r["name"] for r in conn.execute("PRAGMA table_info(ip_geo)")}
+    for col in ("region", "city"):
+        if col not in gcols:
+            conn.execute("ALTER TABLE ip_geo ADD COLUMN %s TEXT" % col)
     # 清洗历史归属地：国家代码统一大写、去空格，空值补默认名
     conn.execute(
         "UPDATE ip_geo SET country_code=UPPER(TRIM(country_code)), country=TRIM(country) "
@@ -461,22 +469,39 @@ def parse_line(line):
 
 # ---------------------------------------------------------------- 归属地
 def geo_lookup(ips, conn):
-    """返回 {ip: {cc, country, isp}}，命中缓存的不再请求。"""
+    """返回 {ip: {cc, country, region, city, isp}}，命中缓存的不再请求。
+
+    缓存命中要求 region IS NOT NULL：那是 v2.0.7 起才写的字段，老行是 NULL，
+    会被重新查一次把省/市补上（一次性回填），之后照常走缓存。
+    """
     ips = [ip for ip in dict.fromkeys(ips) if ip]
     if not ips:
         return {}
     out = {}
     marks = ",".join("?" * len(ips))
     for row in conn.execute(
-        "SELECT ip, country_code, country, isp FROM ip_geo WHERE ip IN (%s)" % marks, ips
+        "SELECT ip, country_code, country, region, city, isp FROM ip_geo WHERE ip IN (%s) AND region IS NOT NULL" % marks,
+        ips,
     ):
-        out[row["ip"]] = {"cc": row["country_code"], "country": row["country"], "isp": row["isp"]}
+        out[row["ip"]] = {
+            "cc": row["country_code"],
+            "country": row["country"],
+            "region": row["region"] or "",
+            "city": row["city"] or "",
+            "isp": row["isp"],
+        }
 
     pending = [ip for ip in ips if ip not in out]
     for i in range(0, len(pending), 100):
         batch = pending[i : i + 100]
         try:
-            body = json.dumps([{"query": ip, "fields": "status,country,countryCode,isp,query"} for ip in batch]).encode()
+            body = json.dumps(
+                [
+                    # regionName/city 跟国家在同一个 batch 响应里，多要这两个字段不额外消耗额度
+                    {"query": ip, "fields": "status,country,countryCode,regionName,city,isp,query"}
+                    for ip in batch
+                ]
+            ).encode()
             req = urllib.request.Request(
                 "http://ip-api.com/batch", data=body, headers={"Content-Type": "application/json"}
             )
@@ -488,6 +513,8 @@ def geo_lookup(ips, conn):
                         # 国家代码统一大写去空格：历史数据里的大小写/空格差异会让汇总分组出现同码不同名
                         "cc": (row.get("countryCode") or "").strip().upper() or "UNKNOWN",
                         "country": (row.get("country") or "").strip() or "未知",
+                        "region": (row.get("regionName") or "").strip(),
+                        "city": (row.get("city") or "").strip(),
                         "isp": (row.get("isp") or "").strip(),
                     }
         except Exception as exc:
@@ -500,9 +527,10 @@ def geo_lookup(ips, conn):
     now = int(time.time() * 1000)
     for ip, g in out.items():
         conn.execute(
-            "INSERT INTO ip_geo (ip, country_code, country, isp, updated_at) VALUES (?,?,?,?,?) "
-            "ON CONFLICT(ip) DO UPDATE SET country_code=excluded.country_code, country=excluded.country, isp=excluded.isp, updated_at=excluded.updated_at",
-            (ip, g["cc"], g["country"], g["isp"], now),
+            "INSERT INTO ip_geo (ip, country_code, country, region, city, isp, updated_at) VALUES (?,?,?,?,?,?,?) "
+            "ON CONFLICT(ip) DO UPDATE SET country_code=excluded.country_code, country=excluded.country, "
+            "region=excluded.region, city=excluded.city, isp=excluded.isp, updated_at=excluded.updated_at",
+            (ip, g["cc"], g["country"], g["region"], g["city"], g["isp"], now),
         )
     conn.commit()
     return out
@@ -545,6 +573,26 @@ def live_summary(conn, run_id):
 
 
 # ---------------------------------------------------------------- 检测流程
+def current_run_id(conn, prefer_active=True):
+    """界面该展示哪一轮：进行中的 > 最近完成的 > 最近有结果的（finalize 失败兜底）。
+
+    /all.txt 订阅传 prefer_active=False：检测跑到一半时不要把半截列表推给订阅者，
+    宁可多给一天旧的完整结果。
+    """
+    queries = [
+        "SELECT id AS rid FROM runs WHERE phase NOT IN ('done','error') ORDER BY id DESC LIMIT 1",
+        "SELECT MAX(id) AS rid FROM runs WHERE phase='done'",
+        "SELECT run_id AS rid FROM run_results GROUP BY run_id ORDER BY run_id DESC LIMIT 1",
+    ]
+    if not prefer_active:
+        queries[0], queries[1] = queries[1], queries[0]
+    for sql in queries:
+        row = conn.execute(sql).fetchone()
+        if row and row["rid"]:
+            return row["rid"]
+    return 0
+
+
 def run_pipeline(conn, reason="manual"):
     started = int(time.time() * 1000)
     cur = conn.execute(
@@ -875,19 +923,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/all.txt" or re.match(r"^/[A-Za-z]{2}\.txt$", path):
             cc = None if path == "/all.txt" else path[1:3].upper()
-            run = self.conn.execute("SELECT MAX(id) AS rid FROM runs WHERE phase='done'").fetchone()
-            rid = run["rid"] if run else None
-            if not rid:
-                # 还没跑完过任何一轮（首次部署 / 上轮 finalize 失败）：退回进行中或最近有结果的轮次
-                row = self.conn.execute(
-                    "SELECT MAX(id) AS rid FROM runs WHERE phase NOT IN ('done','error')"
-                ).fetchone()
-                rid = row["rid"] if row else None
-                if not rid:
-                    row = self.conn.execute(
-                        "SELECT run_id AS rid FROM run_results GROUP BY run_id ORDER BY run_id DESC LIMIT 1"
-                    ).fetchone()
-                    rid = row["rid"] if row else None
+            rid = current_run_id(self.conn, prefer_active=False)
             lines = []
             if rid:
                 sql = (
@@ -972,26 +1008,11 @@ class Handler(BaseHTTPRequestHandler):
             )
 
         if path == "/api/proxies":
-            rid = int(qs.get("run", ["0"])[0] or 0)
-            if not rid:
-                # 没指定轮次时优先看「正在跑的这一轮」，这样检测途中代理页也能实时出结果
-                row = self.conn.execute(
-                    "SELECT id FROM runs WHERE phase NOT IN ('done','error') ORDER BY id DESC LIMIT 1"
-                ).fetchone()
-                if row:
-                    rid = row["id"]
-                else:
-                    row = self.conn.execute("SELECT MAX(id) AS rid FROM runs WHERE phase='done'").fetchone()
-                    rid = (row["rid"] if row else 0) or 0
-                    if not rid:
-                        # 没有完成轮次（上一轮 finalize 失败）：退回最近有结果的一轮
-                        row = self.conn.execute(
-                            "SELECT run_id AS rid FROM run_results GROUP BY run_id ORDER BY run_id DESC LIMIT 1"
-                        ).fetchone()
-                        rid = (row["rid"] if row else 0) or 0
+            rid = int(qs.get("run", ["0"])[0] or 0) or current_run_id(self.conn)
             page = max(1, int(qs.get("page", ["1"])[0]))
             size = min(200, max(10, int(qs.get("size", ["50"])[0])))
             country = qs.get("country", [""])[0]
+            region = qs.get("region", [""])[0]
             proto = qs.get("proto", [""])[0]
             search = qs.get("q", [""])[0].strip()
             alive_only = qs.get("alive", ["1"])[0] != "0"
@@ -1003,6 +1024,9 @@ class Handler(BaseHTTPRequestHandler):
             if country:
                 where.append("COALESCE(g.country_code,'UNKNOWN') = ?")
                 params.append(country)
+            if region:
+                where.append("COALESCE(g.region,'') = ?")
+                params.append(region)
             if proto:
                 where.append("p.proto = ?")
                 params.append(proto)
@@ -1019,13 +1043,32 @@ class Handler(BaseHTTPRequestHandler):
                 dict(r)
                 for r in self.conn.execute(
                     "SELECT p.proto, p.host, p.port, p.username, p.password, r.alive, r.latency_ms, r.exit_ip, "
-                    "COALESCE(g.country_code,'UNKNOWN') AS country_code, COALESCE(g.country,'未知') AS country "
+                    "COALESCE(g.country_code,'UNKNOWN') AS country_code, COALESCE(g.country,'未知') AS country, "
+                    "COALESCE(g.region,'') AS region, COALESCE(g.city,'') AS city, COALESCE(g.isp,'') AS isp "
                     "FROM run_results r JOIN proxies p ON p.id=r.proxy_id LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
                     "WHERE " + clause + " ORDER BY r.alive DESC, r.latency_ms ASC LIMIT ? OFFSET ?",
                     params + [size, (page - 1) * size],
                 )
             ]
             return self._json({"rows": rows, "total": total, "page": page, "size": size, "runId": rid})
+
+        if path == "/api/regions":
+            # 省份下拉的数据源：当前这一轮、当前国家下每个省/州有多少条可用
+            rid = int(qs.get("run", ["0"])[0] or 0) or current_run_id(self.conn)
+            country = qs.get("country", [""])[0]
+            sql = (
+                "SELECT g.region AS region, COUNT(*) AS cnt "
+                "FROM run_results r JOIN proxies p ON p.id=r.proxy_id LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
+                "WHERE r.run_id=? AND r.alive=1 AND COALESCE(g.region,'')<>'' "
+                "AND COALESCE(g.country_code,'UNKNOWN') NOT IN ('HK','MO','TW')"
+            )
+            params = [rid]
+            if country:
+                sql += " AND COALESCE(g.country_code,'UNKNOWN')=?"
+                params.append(country)
+            sql += " GROUP BY g.region ORDER BY cnt DESC"
+            rows = [dict(r) for r in self.conn.execute(sql, params)]
+            return self._json({"rows": rows, "runId": rid})
 
         if path == "/api/runs":
             rows = [

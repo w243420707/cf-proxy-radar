@@ -133,16 +133,10 @@ tr:hover td{background:var(--surface-2)}
 .toast.on{opacity:1}
 .sub-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin:24px 0 2px}
 .sub-head h2{margin:0}
-.sub-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(218px,1fr));gap:10px;margin-top:10px}
-.sub-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:13px 14px;display:flex;flex-direction:column;gap:7px;min-width:0;transition:border-color .15s,transform .15s}
-.sub-card:hover{border-color:var(--accent);transform:translateY(-1px)}
-.sub-card .fmt{align-self:flex-start;font-family:var(--mono);font-size:10px;letter-spacing:.06em;color:var(--accent);border:1px solid var(--border);border-radius:5px;padding:1px 6px}
-.sub-card .nm{font-size:14px;font-weight:500;line-height:1.3;word-break:break-word}
-.sub-card .ds{font-size:11.5px;color:var(--muted);min-height:17px}
-.sub-card .url{font-family:var(--mono);font-size:11.5px;color:var(--muted);text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sub-card .url:hover{color:var(--accent)}
-.sub-card .act{display:flex;gap:6px;margin-top:2px}
-.sub-card .act button{flex:1;font-size:12px;padding:5px 8px}
+.sub-btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.sub-btns button{display:inline-flex;flex-direction:column;align-items:flex-start;gap:2px;padding:9px 13px;line-height:1.35;text-align:left;max-width:100%}
+.sub-btns button .t{font-size:13px;font-weight:500;word-break:break-word}
+.sub-btns button .d{font-family:var(--mono);font-size:11px;color:var(--muted)}
 """
 
 LOGIN_HTML = (
@@ -226,36 +220,12 @@ APP_BODY = r"""
         <select id="region" class="hide" style="min-width:132px"><option value="">全部省份</option></select>
         <button id="exportBtn">导出全部</button>
       </div>
-      <div class="sub-head"><h2>订阅地址</h2><span class="muted" style="font-size:12px">点「打开并复制」会在新标签显示内容，同时复制地址；也可直接点下方地址查看</span></div>
-      <div class="sub-grid">
-        <div class="sub-card">
-          <span class="fmt">BASE64</span>
-          <div class="nm">V2rayN</div>
-          <div class="ds">全类型节点 · v2rayN / v2rayNG</div>
-          <a class="url" href="/sub/v2ray" target="_blank" rel="noopener">/sub/v2ray</a>
-          <div class="act"><button class="primary" id="copyV2raySub">打开并复制</button></div>
-        </div>
-        <div class="sub-card">
-          <span class="fmt">JSON</span>
-          <div class="nm">sing-box</div>
-          <div class="ds">全类型节点 · sing-box 1.8+</div>
-          <a class="url" href="/sub/singbox" target="_blank" rel="noopener">/sub/singbox</a>
-          <div class="act"><button class="primary" id="copySingboxSub">打开并复制</button></div>
-        </div>
-        <div class="sub-card">
-          <span class="fmt">YAML</span>
-          <div class="nm">Clash</div>
-          <div class="ds">全类型节点 · Clash / Meta</div>
-          <a class="url" href="/sub/clash" target="_blank" rel="noopener">/sub/clash</a>
-          <div class="act"><button class="primary" id="copyClashSub">打开并复制</button></div>
-        </div>
-        <div class="sub-card">
-          <span class="fmt">TXT · 一行一个</span>
-          <div class="nm">ALL-http-https-socks4-socks5</div>
-          <div class="ds">仅四种传统协议 · 不含全类型节点</div>
-          <a class="url" href="/all-basic.txt" target="_blank" rel="noopener">/all-basic.txt</a>
-          <div class="act"><button class="primary" id="copyBasicTxt">打开并复制</button></div>
-        </div>
+      <div class="sub-head"><h2>订阅地址</h2><span class="muted" style="font-size:12px">点按钮会打开内容新标签页，并复制地址</span></div>
+      <div class="sub-btns">
+        <button id="copyV2raySub"><span class="t">V2rayN 订阅</span><span class="d">/sub/v2ray · BASE64</span></button>
+        <button id="copySingboxSub"><span class="t">sing-box 订阅</span><span class="d">/sub/singbox · JSON</span></button>
+        <button id="copyClashSub"><span class="t">Clash 订阅</span><span class="d">/sub/clash · YAML</span></button>
+        <button id="copyBasicTxt"><span class="t">ALL-http-https-socks4-socks5</span><span class="d">/all-basic.txt · 一行一个</span></button>
       </div>
       <div class="tbl-wrap">
         <table>

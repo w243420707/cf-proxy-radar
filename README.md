@@ -5,7 +5,7 @@
 
 | 方式 | 适合 | 状态 |
 |---|---|---|
-| **VPS 版（推荐）** | 有台 Linux 小鸡，想跑全量、想稳 | v2.2.3，单文件 Python，零第三方依赖 |
+| **VPS 版（推荐）** | 有台 Linux 小鸡，想跑全量、想稳 | v2.2.4，单文件 Python，零第三方依赖 |
 | Cloudflare Worker 版 | 没有服务器，只想白嫖 | v1.0.3，受免费额度限制，见下方说明 |
 
 ---
@@ -182,6 +182,7 @@ python3 /opt/proxypool/proxypool.py --data /opt/proxypool/data.db --reset-passwo
 
 ## 更新日志
 
+- **v2.2.4**（2026-11-29）：修「可用代理」页搜索框被浏览器自动填上登录账号（`admin`）的问题。搜索框改用 `autocomplete="new-password"` 并加 `data-lpignore` / `data-form-type="other"`，挡住浏览器与第三方密码管理器的自动填充；页面就绪后再兜底清空一次，确保初始为空，不影响用户手动输入。
 - **v2.2.3**（2026-11-29）：修 `/all-basic.txt` 在当前一轮全是分享链接节点时返回空。线上实测 `/all.txt` 有 105 条（69 ss / 22 vless / 14 vmess），传统四协议 0 条，`/all-basic.txt` 按设计筛完自然为空——但用户要的是「只要传统协议」，不该因为这一轮没跑出传统代理就空着。现在当前轮没有传统协议时会自动回退到**最近一轮确实有传统代理存活**的数据（只在已完成轮次里找），跟订阅侧「宁可给旧一点的完整结果」口径一致；两条路径都带 `X-Run-Id` 响应头，一眼看出数据来自哪一轮。注意：这只是取数口径，如果代理源本身长期不产出 http/socks 这类代理，回退也救不了，得在设置里补一个传统 ip:port 代理源。
 - **v2.2.2**（2026-11-29）：v2rayN 订阅按节点名排序。原来 `/sub/v2ray` 按测活耗时输出，导入客户端后节点顺序是乱的；现在导出前按节点名排序，名字里的序号用自然序比较（`VM-2` 在 `VM-10` 前，不会 `1、10、2` 乱跳），导入后的顺序和界面上的区域名一致。只影响 v2rayN 订阅，Clash / sing-box 导出不变。
 - **v2.2.1**（2026-11-29）：订阅区按反馈改成**按钮组**（不做卡片）。四个按钮各两行：第一行名称，第二行路径与格式；点击都会打开内容新标签页并复制地址。四个按钮分别是 V2rayN `/sub/v2ray`（BASE64）、sing-box `/sub/singbox`（JSON）、Clash `/sub/clash`（YAML），以及新增的 `ALL-http-https-socks4-socks5` → `/all-basic.txt`（TXT，一行一个）。`/all-basic.txt` 只输出 http/https/socks4/socks5 四种传统代理，不含 vmess/vless/ss/trojan 等全类型节点，给只认传统格式的客户端用；`/all.txt` 仍是全部协议。

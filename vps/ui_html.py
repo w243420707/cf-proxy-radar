@@ -208,7 +208,7 @@ APP_BODY = r"""
       <h1>可用代理 <span class="n" id="tblCount" style="font-size:13px;color:var(--muted);font-weight:400"></span></h1>
       <p class="sub">只显示最近一轮检测通过的代理，按延迟升序。</p>
       <div class="toolbar">
-        <input type="search" id="q" placeholder="搜索 IP 或端口">
+        <input type="search" id="q" name="ppr_search_box" autocomplete="new-password" spellcheck="false" placeholder="搜索 IP 或端口" data-lpignore="true" data-form-type="other">
         <select id="proto">
           <option value="">全部协议</option>
           <option value="http">HTTP</option>
@@ -609,6 +609,9 @@ try{var saved=localStorage.getItem('ppr-theme');if(saved)document.documentElemen
 
 window.addEventListener('hashchange',renderRoute);
 renderRoute();
+// 浏览器 / 密码管理器常把登录账号塞进这个搜索框。autocomplete 之外再兜底：
+// 页面就绪 500ms 内清空一次，这时人还没来得及输入搜索词。
+window.addEventListener('load',function(){setTimeout(function(){el('q').value='';},500);});
 setInterval(function(){
   if(S.view==='dashboard')loadState();
   // 检测中停在代理页：第一页静默跟随刷新，边测边能看到新结果（翻页查看时不打扰）

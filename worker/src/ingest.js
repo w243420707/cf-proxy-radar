@@ -56,21 +56,27 @@ function parseLine(raw) {
   };
 }
 
-// 源配置：每行是一个 URL，定时器会自动 fetch + 解析
-export const SOURCE_URLS = [
-  // 纯文本（http://、https://、socks4://、socks5:// 前缀）
-  "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/all/data.txt",
-  "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/all-proxies.txt",
-  "https://cdn.jsdelivr.net/gh/maximilianfeix/free-proxy-list/main/all.txt",
-  "https://cdn.jsdelivr.net/gh/solproxy/sol-free-proxy-list/main/all.txt",
-  // CSV（ip,port,type,...）
-  "https://cdn.jsdelivr.net/gh/Thordata/awesome-free-proxy-list/refs/heads/main/proxies/all.csv",
-  // JSON API（protocol,host,port...）
-  "https://proxy.syndrid.com/api/v2/proxies?limit=250",
-  // JSON API（data[] 结构）
-  "https://roundproxies.com/api/get-free-proxies/?limit=500&page=1&sort_by=lastChecked&sort_type=desc",
-];
+// 是否为私网地址
+function isPrivateHost(host) {
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.local')) return true;
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) return false;
+  const a = Number(host.split('.')[0]);
+  if (a === 10 || a === 127 || a === 0) return true;
+  if (a === 172 && Number(host.split('.')[1]) >= 16 && Number(host.split('.')[1]) <= 31) return true;
+  if (a === 192 && Number(host.split('.')[1]) === 168) return true;
+  if (a === 169 && Number(host.split('.')[1]) === 254) return true;
+  return false;
+}
 
+// 日志（仅写控制台，不会计入 D1 quota）
+function log(msg, ...args) {
+  // console.error(msg, ...args);
+}
+
+// ===================== 源专用解析 =====================
+
+// CSV 行：ip,port,type,country,...
 function csvRows(text) { return text.split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith('#')); }
 
 function parseCSVRow(row) {
@@ -97,21 +103,42 @@ function parseCSVRow(row) {
   return { proto, host, port, username: '', password: '' };
 }
 
-function isPrivateHost(host) {
-  if (!host) return true;
-  if (host === 'localhost' || host.endsWith('.local')) return true;
-  if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) return false;
-  const a = Number(host.split('.')[0]);
-  if (a === 10 || a === 127 || a === 0) return true;
-  if (a === 172 && Number(host.split('.')[1]) >= 16 && Number(host.split('.')[1]) <= 31) return true;
-  if (a === 192 && Number(host.split('.')[1]) === 168) return true;
-  if (a === 169 && Number(host.split('.')[1]) === 254) return true;
-  return false;
+// JSON API：{ip,port,protocol,...}
+function parseJSONAPI(item) {
+  const ip = String(item.ip || item.IP || item.ip_address || '').trim();
+  const port = Number(item.port || item.Port || item.port);
+  if (!ip || !port) return null;
+  let proto = String(item.protocol || item.protocol || '').toLowerCase();
+  if (!['http','https','socks4','socks5'].includes(proto)) proto = 'http';
+  const user = String(item.username || item.user || '').trim();
+  const pwd = String(item.password || item.pass || '').trim();
+  return { proto, host: ip, port, username: user || '', password: pwd || '' };
 }
 
-function log(msg, ...args) {
-  // console.error(msg, ...args);
+// RoundProxies：{data:[{ip,port,protocols:[...],...}]}
+function parseRoundProxies(data) {
+  if (!Array.isArray(data)) return [];
+  const out = [];
+  for (const item of data) {
+    const ip = String(item.ip || '').trim();
+    const port = Number(item.port || '');
+    if (!ip || !port) continue;
+    let proto = 'http';
+    if (item.protocols && Array.isArray(item.protocols)) {
+      proto = item.protocols[0].toLowerCase();
+      if (!['http','https','socks4','socks5'].includes(proto)) proto = 'http';
+    } else {
+      proto = String(item.protocol || '').toLowerCase();
+      if (!['http','https','socks4','socks5'].includes(proto)) proto = 'http';
+    }
+    const user = String(item.username || item.user || '').trim();
+    const pwd = String(item.password || item.pass || '').trim();
+    out.push({ proto, host: ip, port, username: user || '', password: pwd || '' });
+  }
+  return out;
 }
+
+// ===================== 通用 fetch =====================
 
 async function fetchText(cf, url) {
   try {
@@ -157,14 +184,8 @@ async function fetchAPI(cf, url) {
     if (!Array.isArray(data)) return [];
     const out = [];
     for (const item of data) {
-      const ip = String(item.ip || item.IP || item.ip_address || '').trim();
-      const port = Number(item.port || item.Port || item.port);
-      if (!ip || !port) continue;
-      let proto = String(item.protocol || item.protocol || '').toLowerCase();
-      if (!['http','https','socks4','socks5'].includes(proto)) proto = 'http';
-      const user = String(item.username || item.user || '').trim();
-      const pwd = String(item.password || item.pass || '').trim();
-      out.push({ proto, host: ip, port, username: user || '', password: pwd || '' });
+      const parsed = parseJSONAPI(item);
+      if (parsed) out.push(parsed);
     }
     return out;
   } catch (e) {
@@ -173,40 +194,39 @@ async function fetchAPI(cf, url) {
   }
 }
 
-// API（RoundProxies）：data[] 结构，protocols 是数组
-function fetchAPIData(cf, url) {
+async function fetchAPIData(cf, url) {
   try {
     const res = await fetch(url, { cf: { cacheTtl: 0 }, signal: new AbortController().signal });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
     if (!data || !data.data || !Array.isArray(data.data)) return [];
-    const out = [];
-    for (const item of data.data) {
-      const ip = String(item.ip || '').trim();
-      const port = Number(item.port || '');
-      if (!ip || !port) continue;
-      let proto = 'http';
-      if (item.protocols && Array.isArray(item.protocols)) {
-        proto = item.protocols[0].toLowerCase();
-        if (!['http','https','socks4','socks5'].includes(proto)) proto = 'http';
-      } else {
-        proto = String(item.protocol || '').toLowerCase();
-        if (!['http','https','socks4','socks5'].includes(proto)) proto = 'http';
-      }
-      const user = String(item.username || item.user || '').trim();
-      const pwd = String(item.password || item.pass || '').trim();
-      out.push({ proto, host: ip, port, username: user || '', password: pwd || '' });
-    }
-    return out;
+    return parseRoundProxies(data.data);
   } catch (e) {
     log('API data fetch error %s: %s', url, e);
     return [];
   }
 }
 
+// ===================== 源配置清单 =====================
+
+export const SOURCE_URLS = [
+  // 1. 纯文本（带协议前缀）
+  "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/all/data.txt",
+  "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/all-proxies.txt",
+  "https://cdn.jsdelivr.net/gh/maximilianfeix/free-proxy-list/main/all.txt",
+  "https://cdn.jsdelivr.net/gh/solproxy/sol-free-proxy-list/main/all.txt",
+  // CSV（ip,port,type,country,...）
+  "https://cdn.jsdelivr.net/gh/Thordata/awesome-free-proxy-list/refs/heads/main/proxies/all.csv",
+  // JSON API（protocol,host,port...）
+  "https://proxy.syndrid.com/api/v2/proxies?limit=250",
+  // JSON API data[] 结构
+  "https://roundproxies.com/api/get-free-proxies/?limit=500&page=1&sort_by=lastChecked&sort_type=desc",
+];
+
+// ===================== 主流程：源拉取与入库 =====================
+
 export async function ingestSources(env) {
   const ROWS_PER_INSERT = 14;
-  const MAX_SOURCE_BYTES = 1_500_000;
   const now = Date.now();
   const totalUpserted = [];
 

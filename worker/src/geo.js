@@ -1,7 +1,7 @@
 // 出口 IP 归属地：D1 缓存优先 → ip-api 批量（每 tick 1 批 ≤100）→ ipwho.is 少量降级。
 import { q, batch } from './db.js';
 
-const IP_API_BATCH = 'http://ip-api.com/batch';
+const IP_API_BATCH = 'http://ip-api.com/batch?lang=zh-CN';
 const IP_WHO_IS = 'https://ipwho.is/';
 const BATCH_SIZE = 100;
 const FALLBACK_MAX = 5;

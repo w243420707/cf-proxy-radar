@@ -32,14 +32,16 @@ ARCH_MAP = {
 
 TYPE_MAP = {
     "vmess": "vmess", "vless": "vless", "trojan": "trojan", "ss": "ss",
-    "ssr": "ssr", "hysteria2": "hysteria2", "tuic": "tuic", "anytls": "anytls",
+    "ssr": "ssr", "hysteria": "hysteria", "hysteria2": "hysteria2",
+    "tuic": "tuic", "anytls": "anytls",
     "socks5": "socks5", "http": "http", "https": "http",
 }
 
 # mihomo 各协议认的凭据字段名
 SECRET_KEY = {
     "vmess": "uuid", "vless": "uuid", "trojan": "password", "ss": "password",
-    "ssr": "password", "hysteria2": "password", "tuic": "password", "anytls": "password",
+    "ssr": "password", "hysteria": "auth", "hysteria2": "password",
+    "tuic": "password", "anytls": "password",
     "socks5": "username", "http": "username",
 }
 
@@ -265,6 +267,20 @@ def _proxy_block(name, node):
             if params.get("security") == "reality":
                 lines.append('    reality-opts: {public-key: %s, short-id: %s}'
                              % (_yaml_quote(params.get("pbk", "")), _yaml_quote(params.get("sid", ""))))
+    if proto == "hysteria":
+        # mihomo 的 hysteria v1：auth 是字符串凭据，up/down 单位 Mbps
+        up = params.get("upmbps") or params.get("up")
+        down = params.get("downmbps") or params.get("down")
+        if up:
+            lines.append('    up: "%s Mbps"' % up)
+        if down:
+            lines.append('    down: "%s Mbps"' % down)
+        if params.get("sni"):
+            lines.append('    sni: %s' % _yaml_quote(params["sni"]))
+        if params.get("alpn"):
+            lines.append('    alpn: [%s]' % _yaml_quote(params["alpn"]))
+        if params.get("insecure"):
+            lines.append('    skip-cert-verify: true')
     if proto == "hysteria2":
         if params.get("sni"):
             lines.append('    sni: %s' % _yaml_quote(params["sni"]))

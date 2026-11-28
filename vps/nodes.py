@@ -15,7 +15,7 @@ Node = dict  # {proto, server, port, secret, params:{...}, name_hint}
 
 SHARE_SCHEMES = (
     "vmess://", "vless://", "trojan://", "ss://", "ssr://",
-    "hysteria2://", "hy2://", "tuic://", "anytls://",
+    "hysteria2://", "hy2://", "hysteria://", "tuic://", "anytls://",
 )
 
 
@@ -145,7 +145,24 @@ def _parse_vmess(link: str) -> Node | None:
     }
 
 
+def _bracket_bare_ipv6(link: str) -> str:
+    """订阅里常见裸 IPv6 主机 `hysteria2://u@2001:db8::1:443?...`，
+    urlparse 会当成端口里带冒号而报错。给主机段补上方括号再交给 urlparse。"""
+    head, sep, tail = link.partition("://")
+    if not sep or "@" not in tail:
+        return link
+    cred, sep2, rest = tail.partition("@")
+    if not sep2:
+        return link
+    # 主机部分：从开头到最后一个 :端口（端口后是 ? 或 # 或结尾）
+    m = _re.match(r"^([0-9a-fA-F:.]+):(\d+)(.*)$", rest, _re.S)
+    if not m or ":" not in m.group(1) or "[" in m.group(1):
+        return link
+    return "%s://%s@[%s]:%s%s" % (head, cred, m.group(1), m.group(2), m.group(3))
+
+
 def _parse_userinfo_link(link: str, kind: str) -> Node | None:
+    link = _bracket_bare_ipv6(link)
     try:
         u = urlparse(link)
         port = u.port
@@ -154,7 +171,8 @@ def _parse_userinfo_link(link: str, kind: str) -> Node | None:
     if not u.hostname:
         return None
     default = {"vless": 443, "trojan": 443, "hysteria2": 443, "hy2": 443,
-               "tuic": 443, "anytls": 443, "http": 80, "socks5": 1080}.get(kind, 443)
+               "hysteria": 443, "tuic": 443, "anytls": 443, "http": 80,
+               "socks5": 1080}.get(kind, 443)
     port = port or default
     secret = unquote(u.username or "")
     password = ""
@@ -266,6 +284,8 @@ def parse_share_link(line: str) -> Node | None:
         return _parse_ssr(s)
     if s.startswith("hysteria2://") or s.startswith("hy2://"):
         return _parse_userinfo_link(s, "hysteria2")
+    if s.startswith("hysteria://"):
+        return _parse_userinfo_link(s, "hysteria")
     if s.startswith("tuic://"):
         return _parse_userinfo_link(s, "tuic")
     if s.startswith("anytls://"):
@@ -679,6 +699,14 @@ def export_v2ray(nodes):
             tail = "?" + urlencode(q) if q else ""
             out.append("tuic://%s@%s:%d%s#%s" % (
                 user, server, port, tail, quote(name, safe="")))
+        elif proto == "hysteria":
+            q = {}
+            for k in ("upmbps", "downmbps", "sni", "alpn", "insecure", "obfs"):
+                if p.get(k):
+                    q[k] = p[k]
+            tail = "?" + urlencode(q) if q else ""
+            out.append("hysteria://%s@%s:%d%s#%s" % (
+                quote(secret, safe=""), server, port, tail, quote(name, safe="")))
         elif proto in ("http", "https", "socks5", "socks4", "socks4a"):
             scheme = "http" if proto == "https" else proto
             user = p.get("username") or secret
@@ -731,6 +759,14 @@ def export_clash(nodes):
             lines.append("    cipher: " + _yaml_str(p.get("scy") or "auto"))
             if p.get("flow"):
                 lines.append("    flow: " + _yaml_str(p["flow"]))
+        elif typ == "hysteria":
+            lines.append("    auth: " + _yaml_str(n.get("secret", "")))
+            up = p.get("upmbps") or p.get("up")
+            down = p.get("downmbps") or p.get("down")
+            if up:
+                lines.append("    up: " + _yaml_str("%s Mbps" % up))
+            if down:
+                lines.append("    down: " + _yaml_str("%s Mbps" % down))
         elif typ in ("trojan", "ss", "ssr", "hysteria2", "tuic", "anytls"):
             lines.append("    password: " + _yaml_str(p.get("password") or n.get("secret", "")))
         elif typ in ("socks5", "http"):

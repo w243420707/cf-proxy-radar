@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.3.4"
+VERSION = "2.3.5"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -134,6 +134,12 @@ def init_db(conn):
           region TEXT,
           city TEXT,
           isp TEXT NOT NULL DEFAULT '',
+          updated_at INTEGER NOT NULL
+        );
+        -- 英文地名 -> 中文，避免同一个地名反复调翻译接口（每天 1000 次配额）
+        CREATE TABLE IF NOT EXISTS geo_zh (
+          src TEXT PRIMARY KEY,
+          zh TEXT NOT NULL,
           updated_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS run_summary (
@@ -640,26 +646,81 @@ def parse_line(line):
 
 
 # ---------------------------------------------------------------- 归属地
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+# 每次归属地查询最多新翻这么多条，避免一次把 MyMemory 每天 1000 词的额度耗尽
+GEO_TR_BUDGET = 150
+
+
+def _my_mem_translate(text, timeout=6):
+    """MyMemory 免费翻译，返回中文；失败/超配额返回空串。"""
+    try:
+        url = "https://api.mymemory.translated.net/get?q=%s&langpair=en|zh-CN" % urllib.parse.quote(text)
+        req = urllib.request.Request(url, headers={"User-Agent": "proxypool/2.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        zh = ((data.get("responseData") or {}).get("translatedText") or "").strip()
+        if not zh or "MYMEMORY WARNING" in zh.upper():
+            return ""
+        return zh
+    except Exception:
+        return ""
+
+
+def _place_zh(conn, text, budget):
+    """英文地名翻中文：先查 geo_zh 缓存，未命中才调接口（受 budget 限制）。
+    已经是中文的直接返回；翻译失败保留原文。"""
+    text = (text or "").strip()
+    if not text or CJK_RE.search(text):
+        return text
+    row = conn.execute("SELECT zh FROM geo_zh WHERE src=?", (text,)).fetchone()
+    if row:
+        return row["zh"]
+    if budget[0] <= 0:
+        return text
+    budget[0] -= 1
+    zh = _my_mem_translate(text)
+    if zh and zh != text and CJK_RE.search(zh):
+        conn.execute(
+            "INSERT OR REPLACE INTO geo_zh (src, zh, updated_at) VALUES (?,?,?)",
+            (text, zh, int(time.time() * 1000)),
+        )
+        return zh
+    return text
+
+
 def geo_lookup(ips, conn):
     """返回 {ip: {cc, country, region, city, isp}}，命中缓存的不再请求。
 
     缓存命中要求 region IS NOT NULL：那是 v2.0.7 起才写的字段，老行是 NULL，
     会被重新查一次把省/市补上（一次性回填），之后照常走缓存。
+    新增：ip-api 只给英文 province/city，这里用 MyMemory 翻译一次并写进 SQLite，
+    这样下次查询直接读中文，不再消耗翻译配额。
     """
     ips = [ip for ip in dict.fromkeys(ips) if ip]
     if not ips:
         return {}
     out = {}
+    budget = [GEO_TR_BUDGET]  # 整轮共享额度，不是每个 IP 各 150 条
     marks = ",".join("?" * len(ips))
     for row in conn.execute(
         "SELECT ip, country_code, country, region, city, isp FROM ip_geo WHERE ip IN (%s) AND region IS NOT NULL" % marks,
         ips,
     ):
+        region = row["region"] or ""
+        city = row["city"] or ""
+        # 老库里存的是英文地名：读的时候补翻一次并回写，之后就走中文缓存
+        region_zh = _place_zh(conn, region, budget) if region else ""
+        city_zh = _place_zh(conn, city, budget) if city else ""
+        if region_zh != region or city_zh != city:
+            conn.execute(
+                "UPDATE ip_geo SET region=?, city=? WHERE ip=?",
+                (region_zh, city_zh, row["ip"]),
+            )
         out[row["ip"]] = {
             "cc": row["country_code"],
             "country": row["country"],
-            "region": row["region"] or "",
-            "city": row["city"] or "",
+            "region": region_zh,
+            "city": city_zh,
             "isp": row["isp"],
         }
 
@@ -681,13 +742,23 @@ def geo_lookup(ips, conn):
                 rows = json.loads(resp.read().decode())
             for row, ip in zip(rows, batch):
                 if row.get("status") == "success":
+                    cc = (row.get("countryCode") or "").strip().upper() or "UNKNOWN"
+                    country = (row.get("country") or "").strip() or "未知"
+                    region_raw = (row.get("regionName") or "").strip()
+                    city_raw = (row.get("city") or "").strip()
+                    # ip-api 只给英文，MyMemory 翻译一次并写进 SQLite 缓存（整轮共享 150 条额度，之后直接读缓存）
+                    region_zh = _place_zh(conn, region_raw, budget) if region_raw else ""
+                    city_zh = _place_zh(conn, city_raw, budget) if city_raw else ""
+                    conn.execute(
+                        "INSERT OR REPLACE INTO ip_geo (ip, country_code, country, region, city, isp, updated_at) VALUES (?,?,?,?,?,?,?)",
+                        (ip, cc, country, region_zh, city_zh, row.get("isp") or "", int(time.time() * 1000)),
+                    )
                     out[ip] = {
-                        # 国家代码统一大写去空格：历史数据里的大小写/空格差异会让汇总分组出现同码不同名
-                        "cc": (row.get("countryCode") or "").strip().upper() or "UNKNOWN",
-                        "country": (row.get("country") or "").strip() or "未知",
-                        "region": (row.get("regionName") or "").strip(),
-                        "city": (row.get("city") or "").strip(),
-                        "isp": (row.get("isp") or "").strip(),
+                        "cc": cc,
+                        "country": country,
+                        "region": region_zh,
+                        "city": city_zh,
+                        "isp": row.get("isp") or "",
                     }
         except Exception as exc:
             # 归属地失败不影响可用性，但要在日志里留痕，否则界面全是「未知」查不出原因
@@ -699,9 +770,7 @@ def geo_lookup(ips, conn):
     now = int(time.time() * 1000)
     for ip, g in out.items():
         conn.execute(
-            "INSERT INTO ip_geo (ip, country_code, country, region, city, isp, updated_at) VALUES (?,?,?,?,?,?,?) "
-            "ON CONFLICT(ip) DO UPDATE SET country_code=excluded.country_code, country=excluded.country, "
-            "region=excluded.region, city=excluded.city, isp=excluded.isp, updated_at=excluded.updated_at",
+            "INSERT OR REPLACE INTO ip_geo (ip, country_code, country, region, city, isp, updated_at) VALUES (?,?,?,?,?,?,?)",
             (ip, g["cc"], g["country"], g["region"], g["city"], g["isp"], now),
         )
     conn.commit()

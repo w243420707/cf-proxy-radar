@@ -493,7 +493,7 @@ function renderCountries(){
     var d=document.createElement('div');d.className='cc';
     var parts=Object.keys(c.protos).map(function(p){return p+' '+c.protos[p];}).join(' · ');
     d.innerHTML='<button class="url" title="打开纯文本订阅">订阅</button>'
-      +'<div class="top"><span>'+flag(c.cc)+'</span><span>'+esc(ccZh(c.cc,c.country))+'</span></div>'
+      +'<div class="top"><span>'+esc(ccZh(c.cc,c.country))+'</span></div>'
       +'<div class="n">'+c.alive+'</div><div class="sub2">'+esc(parts)+'</div>';
     d.onclick=function(){go('proxies',{country:c.cc});};
     d.querySelector('.url').onclick=function(ev){ev.stopPropagation();window.open('/'+c.cc+'.txt','_blank');};
@@ -505,7 +505,7 @@ function renderCountryOptions(){
   var sel=el('country');var cur=S.country||'';
   sel.innerHTML='<option value="">全部地区</option>';
   aggCountries().forEach(function(c){
-    var o=document.createElement('option');o.value=c.cc;o.textContent=flag(c.cc)+' '+ccZh(c.cc,c.country)+' ('+c.alive+')';
+    var o=document.createElement('option');o.value=c.cc;o.textContent=ccZh(c.cc,c.country)+' ('+c.alive+')';
     sel.appendChild(o);
   });
   sel.value=cur;
@@ -553,7 +553,7 @@ function loadProxies(){
       var addr=r.host+':'+r.port;
       tr.innerHTML='<td><span class="badge '+r.proto+'">'+r.proto.toUpperCase()+'</span></td>'
         +'<td class="mono">'+esc(addr)+'</td>'
-        +'<td class="place" title="'+esc(placeTip(r))+'">'+flag(r.country_code)+' '+esc(placeOf(r))+'</td>'
+        +'<td class="place" title="'+esc(placeTip(r))+'">'+esc(placeOf(r))+'</td>'
         +'<td class="lat '+cls+'">'+lat+' ms</td>'
         +'<td class="mono muted">'+esc(r.exit_ip||'—')+'</td>'
         +'<td><button class="ghost" data-copy="'+esc(r.proto+'://'+auth+addr)+'">复制</button></td>';

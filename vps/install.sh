@@ -220,13 +220,13 @@ try:
     assets = [a for a in rel.get("assets", []) if a.get("name")]
     names = [a["name"] for a in assets]
     preferred = [
-        "sing-box-%s-%s.tar.gz" % (version, s_arch),
-        "sing-box-%s-%s-glibc.tar.gz" % (version, s_arch),
-        "sing-box-%s-%s-musl.tar.gz" % (version, s_arch),
+        "sing-box-%s-linux-%s.tar.gz" % (version, s_arch),
+        "sing-box-%s-linux-%s-glibc.tar.gz" % (version, s_arch),
+        "sing-box-%s-linux-%s-musl.tar.gz" % (version, s_arch),
     ]
     name = next((p for p in preferred if p in names), None)
     if not name:
-        name = next((n for n in names if n.startswith("sing-box-%s-%s-" % (version, s_arch))
+        name = next((n for n in names if n.startswith("sing-box-%s-linux-%s" % (version, s_arch))
                      and n.endswith(".tar.gz")), None)
     path = os.path.join(bin_dir, "sing-box")
     if not name:
@@ -342,27 +342,36 @@ do_install() {
 
 do_update() {
   need_root; need_python; load_conf
-  say "${C_ACC}更新 Proxy Pool Radar${C_RESET}"
-  hr
 
   local local_only=0
   [ "${2:-}" = "--local" ] && local_only=1
 
+  if [ "${PPR_REEXEC:-}" != "1" ]; then
+    say "${C_ACC}更新 Proxy Pool Radar${C_RESET}"
+    hr
+  fi
+
   # 只有 vps/ 的上一级才是 git 仓库；APP_DIR(/opt/proxypool) 只是部署目标目录，
   # 所以不能拿 APP_DIR 判断——那样永远判定为「非 git 仓库」，更新等于原地复制旧文件。
-  if [ -d "${REPO_DIR}/.git" ]; then
-    if [ "$local_only" = "1" ]; then
-      warn "已指定 --local：跳过 git pull，直接部署当前目录的代码"
-    else
-      say "拉取源码：git -C ${REPO_DIR} pull --ff-only"
-      if ! git -C "$REPO_DIR" pull --ff-only; then
-        err "git pull 失败，代码没有更新（私有仓库需要凭据，或本地有未提交改动）"
-        say "  排查：git -C ${REPO_DIR} status && git -C ${REPO_DIR} remote -v"
-        say "  确认无误后可用本地代码覆盖：bash $0 update --local"
-        exit 1
-      fi
+  #
+  # 关键：bash 会把运行中的脚本读进内存。git pull 若更新了 install.sh 本身，
+  # 当前进程仍在执行旧代码（2026-11-29 就因此漏掉了内核安装）。pull 完成后
+  # 重新 exec 新脚本；PPR_REEXEC 标记防止死循环。
+  if [ "${PPR_REEXEC:-}" != "1" ] && [ "$local_only" = "0" ] && [ -d "${REPO_DIR}/.git" ]; then
+    say "拉取源码：git -C ${REPO_DIR} pull --ff-only"
+    if ! git -C "$REPO_DIR" pull --ff-only; then
+      err "git pull 失败，代码没有更新（私有仓库需要凭据，或本地有未提交改动）"
+      say "  排查：git -C ${REPO_DIR} status && git -C ${REPO_DIR} remote -v"
+      say "  确认无误后可用本地代码覆盖：bash $0 update --local"
+      exit 1
     fi
-  else
+    say "${C_DIM}源码已更新，重新载入更新脚本…${C_RESET}"
+    PPR_REEXEC=1 exec bash "${SRC_DIR}/install.sh" update
+  fi
+
+  if [ "$local_only" = "1" ]; then
+    warn "已指定 --local：跳过 git pull，直接部署当前目录的代码"
+  elif [ ! -d "${REPO_DIR}/.git" ]; then
     warn "未找到 git 仓库（${REPO_DIR}/.git），直接部署当前目录的代码"
   fi
 

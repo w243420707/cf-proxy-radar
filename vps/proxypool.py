@@ -30,13 +30,13 @@ from nodes import (
     detect_subscription, parse_share_link, parse_subscription, node_fingerprint,
     export_v2ray, export_clash, export_singbox, node_display_name,
 )
-from cores import core_status, probe_nodes, validate_singbox
+from cores import core_status, ensure_cores, probe_nodes, validate_singbox
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.1.3"
+VERSION = "2.1.4"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -1576,6 +1576,18 @@ def main():
     repaired = repair_failed_finalize(conn)
     if repaired:
         print("已补收 %d 个「检测完成但汇总写失败」的轮次，数据恢复为正常完成" % repaired, flush=True)
+
+    # 测活内核自举：分享链接节点（vmess/vless/ss/…）必须靠 mihomo 起本地监听。
+    # 旧版 install.sh 在 git pull 自更新时会漏装内核，这里在进程启动时兜底。
+    try:
+        _cores, _cores_changed = ensure_cores()
+        if _cores_changed:
+            set_setting(conn, "last_finish_ts", "0")
+            print("测活内核已就绪，约 30 秒内自动跑新一轮；分享链接节点将进入订阅", flush=True)
+        elif not any(_cores.get(k, {}).get("ok") for k in ("mihomo", "singbox")):
+            print("注意：测活内核不可用，分享链接节点本轮无法测活（普通代理不受影响）", flush=True)
+    except Exception as exc:
+        print("内核自检失败：%s" % exc, flush=True)
 
     threading.Thread(target=scheduler, args=(conn,), daemon=True).start()
 

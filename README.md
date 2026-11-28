@@ -5,7 +5,7 @@
 
 | 方式 | 适合 | 状态 |
 |---|---|---|
-| **VPS 版（推荐）** | 有台 Linux 小鸡，想跑全量、想稳 | v2.2.1，单文件 Python，零第三方依赖 |
+| **VPS 版（推荐）** | 有台 Linux 小鸡，想跑全量、想稳 | v2.2.2，单文件 Python，零第三方依赖 |
 | Cloudflare Worker 版 | 没有服务器，只想白嫖 | v1.0.3，受免费额度限制，见下方说明 |
 
 ---
@@ -182,6 +182,7 @@ python3 /opt/proxypool/proxypool.py --data /opt/proxypool/data.db --reset-passwo
 
 ## 更新日志
 
+- **v2.2.2**（2026-11-29）：v2rayN 订阅按节点名排序。原来 `/sub/v2ray` 按测活耗时输出，导入客户端后节点顺序是乱的；现在导出前按节点名排序，名字里的序号用自然序比较（`VM-2` 在 `VM-10` 前，不会 `1、10、2` 乱跳），导入后的顺序和界面上的区域名一致。只影响 v2rayN 订阅，Clash / sing-box 导出不变。
 - **v2.2.1**（2026-11-29）：订阅区按反馈改成**按钮组**（不做卡片）。四个按钮各两行：第一行名称，第二行路径与格式；点击都会打开内容新标签页并复制地址。四个按钮分别是 V2rayN `/sub/v2ray`（BASE64）、sing-box `/sub/singbox`（JSON）、Clash `/sub/clash`（YAML），以及新增的 `ALL-http-https-socks4-socks5` → `/all-basic.txt`（TXT，一行一个）。`/all-basic.txt` 只输出 http/https/socks4/socks5 四种传统代理，不含 vmess/vless/ss/trojan 等全类型节点，给只认传统格式的客户端用；`/all.txt` 仍是全部协议。
 - **v2.2.0**（2026-11-29）：订阅区改版 + 新增传统协议 TXT 订阅。原来「可用代理」页的订阅是三个裸链接加全角空格对齐，观感差且信息不全；现在改成四张卡片，每张显示格式徽标（BASE64 / JSON / YAML / TXT）、用途说明、明文地址和一个「打开并复制」按钮，明暗两套主题下都能看清。新增第四张 `ALL-http-https-socks4-socks5` 卡片，对应新路由 `/all-basic.txt`：只输出 `http://` / `https://` / `socks4://` / `socks5://` 四种传统代理，一行一个，不含 vmess/vless/ss/trojan 等全类型节点，给只认传统格式的客户端用；`/all.txt` 仍是全部协议。
 - **v2.1.9**（2026-11-29）：用户反馈「订阅按钮点开是空的」「/HK.txt 空」。查证 `/sub/v2ray` 等三个订阅完全正常（103 节点、28KB），问题是交互：按钮原本只把订阅链接复制到剪贴板、不显示内容，看起来像没反应；而且截图是 v2.1.7 旧缓存。改动：① 三个按钮点击后同时**打开订阅内容新标签页**并复制链接，按钮下方新增三个明文订阅地址可直接点开/导入；② `/HK.txt` 等地区订阅原来只读 `run_results`（普通代理），不含全类型节点，现在复用 `subscription_nodes` 合并普通代理+全类型节点并按国家代码过滤；③ 顺带修 `subscription_nodes` 把中文国名（如「中国香港」）塞进 cc 字段的 bug——cc 现在优先用两字母代码，国旗和地区过滤才正确。验证：HK.txt 正确返回 2 个香港 ss 节点、US.txt 1 个、all.txt 全部。

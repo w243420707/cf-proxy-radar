@@ -577,10 +577,19 @@ def _name_of(n):
     return n.get("name_hint") or node_display_name(n, 1)
 
 
+def _name_sort_key(n):
+    """节点名自然序：数字段按数值比，避免「…VM-2」排到「…VM-10」后面。"""
+    parts = _re.split(r"(\d+)", _name_of(n))
+    return [(1, int(p)) if p.isdigit() else (0, p) for p in parts]
+
+
 def export_v2ray(nodes):
-    """生成 v2rayN 导入用的分享链接（每行一条）；外层订阅再做 base64。"""
+    """生成 v2rayN 导入用的分享链接（每行一条）；外层订阅再做 base64。
+
+    按节点名排序后再输出，导入客户端里的顺序和界面上的区域名一致。
+    """
     out = []
-    for n in nodes:
+    for n in sorted(nodes, key=_name_sort_key):
         p = n.get("params") or {}
         name = _name_of(n)
         proto = (n.get("proto") or "").lower()

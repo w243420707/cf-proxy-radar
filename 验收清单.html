@@ -45,7 +45,7 @@ a:hover{text-decoration:underline}
     <div><span class="k">账号</span><b>admin</b></div>
     <div><span class="k">密码</span><b>admin123</b>（建议登录后立刻改）</div>
     <div><span class="k">仓库</span><a href="https://github.com/w243420707/cf-proxy-radar">cf-proxy-radar</a></div>
-    <div><span class="k">本次验证</span><b>v2.2.7 · 停止按钮</b></div>
+    <div><span class="k">本次验证</span><b>v2.3.1 · 内核阶段停止</b></div>
   </div>
 
   <div class="step">
@@ -79,10 +79,10 @@ a:hover{text-decoration:underline}
   <div class="step">
     <div class="n">4</div>
     <div>
-      <h3>检测中可以一键停止</h3>
-      <p>点「立即检测」，等状态变成「进行中」后，再点旁边的红色「停止」。</p>
-      <div class="exp">按钮立刻变成「停止中」；当前批次跑完后回到「空闲」，状态行显示「上一轮中断：用户手动停止」；再点「立即检测」可以重新开始。</div>
-      <div class="exp warn">不是强制杀进程：正在跑的一批会先结束。默认 80 并发、单条 1.5 秒，通常几秒到几十秒。</div>
+      <h3>检测中（含内核阶段）可以一键停止</h3>
+      <p>点「立即检测」，等状态变成「进行中」或「node-geo」后，再点旁边的红色「停止」。</p>
+      <div class="exp">按钮立刻变成「停止中」；几秒内回到「空闲」，状态行显示「上一轮中断：用户手动停止」；再点「立即检测」可以重新开始。</div>
+      <div class="exp warn">进入 vmess/vless/ss 等内核测活时，进度数字现在每小批上涨，不再长时间停在同一个数；点停止会终止当前内核进程。</div>
     </div>
   </div>
 

@@ -31,7 +31,10 @@ from nodes import (
     detect_subscription, parse_share_link, parse_subscription, node_fingerprint,
     export_v2ray, export_clash, export_singbox, node_display_name,
 )
-from cores import core_status, ensure_cores, probe_nodes, validate_singbox
+from cores import (
+    core_status, ensure_cores, probe_nodes, validate_singbox,
+    StopRequested, stop_current_probe,
+)
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -39,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.3.0"
+VERSION = "2.3.1"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -477,20 +480,29 @@ def check_proxy(proxy, timeout=2.0, targets=None):
     }
 
 
-def check_proxies_batch(proxies, timeout, workers=80):
-    """并发探测一批代理，返回 {proxy_id: result}。"""
+def check_proxies_batch(proxies, timeout, workers=80, stop_event=None):
+    """并发探测一批代理，返回 {proxy_id: result}；停止时不再等待整批跑完。"""
     results = {}
     if not proxies:
         return results
+    if stop_event is not None and stop_event.is_set():
+        return results
     workers = max(1, min(workers, len(proxies)))
-    with ThreadPoolExecutor(max_workers=workers) as ex:
+    ex = ThreadPoolExecutor(max_workers=workers)
+    try:
         futures = {ex.submit(check_proxy, p, timeout, FAST_TARGETS): p["id"] for p in proxies}
         for fut in as_completed(futures):
+            if stop_event is not None and stop_event.is_set():
+                for pending in futures:
+                    pending.cancel()
+                break
             pid = futures[fut]
             try:
                 results[pid] = fut.result()
             except Exception as exc:
                 results[pid] = {"alive": False, "latency_ms": 0, "exit_ip": None, "error": str(exc)}
+    finally:
+        ex.shutdown(wait=False)
     return results
 
 
@@ -942,7 +954,7 @@ def run_pipeline(conn, reason="manual", stop_event=None):
         for i in range(0, len(rows), batch_size):
             ensure_active()
             batch = [dict(r) for r in rows[i : i + batch_size]]
-            results = check_proxies_batch(batch, timeout, workers=workers)
+            results = check_proxies_batch(batch, timeout, workers=workers, stop_event=stop_event)
 
             now = int(time.time() * 1000)
             out = []
@@ -985,39 +997,65 @@ def run_pipeline(conn, reason="manual", stop_event=None):
                         geo_lookup(batch_ips, conn)
                     except Exception as exc:
                         sys.stderr.write("[geo] 增量解析 %d 个 IP 失败：%s\n" % (len(batch_ips), exc))
-        # --- 全类型节点：mihomo 批量测活，结果写进 node_results
+        # --- 全类型节点：mihomo 批量测活，边测边写结果与进度
         if node_items:
             ensure_active()
+            node_now = int(time.time() * 1000)
+            conn.execute(
+                "UPDATE runs SET phase='node', updated_at=? WHERE id=?", (node_now, run_id)
+            )
+            conn.commit()
+
+            alive_base = alive
+            node_alive = 0
+            node_checked = 0
+
+            def save_node_chunk(offset, chunk_results):
+                nonlocal node_alive, node_checked
+                now = int(time.time() * 1000)
+                out = []
+                for j, res in enumerate(chunk_results):
+                    node = node_items[offset + j]
+                    res = res or {}
+                    is_alive = 1 if res.get("alive") else 0
+                    out.append((
+                        run_id, node["id"], is_alive, int(res.get("latency_ms") or 0),
+                        res.get("exit_ip"), str(res.get("error") or "")[:200], now,
+                    ))
+                    node_alive += is_alive
+                conn.executemany(
+                    "INSERT OR REPLACE INTO node_results "
+                    "(run_id, node_id, alive, latency_ms, exit_ip, error, checked_at) "
+                    "VALUES (?,?,?,?,?,?,?)", out,
+                )
+                node_checked += len(chunk_results)
+                conn.execute(
+                    "UPDATE runs SET checked=?, alive=?, phase='node-geo', updated_at=? WHERE id=?",
+                    (checked + node_checked, alive_base + node_alive, now, run_id),
+                )
+                conn.commit()
+
             try:
                 node_workers = max(20, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))
-                probe_results = probe_nodes(node_items, timeout=timeout, workers=node_workers)
+                probe_nodes(node_items, timeout=timeout, workers=node_workers,
+                            stop_event=stop_event, progress=save_node_chunk)
+            except StopRequested:
+                raise
             except Exception as exc:
                 sys.stderr.write("[node] 测活异常：%s\n" % exc)
-                probe_results = [
+                node_alive = 0
+                node_checked = 0
+                save_node_chunk(0, [
                     {"alive": False, "latency_ms": 0, "exit_ip": None,
                      "error": ("测活异常：%s" % exc)[:200]}
                     for _ in node_items
-                ]
+                ])
             ensure_active()
-            node_now = int(time.time() * 1000)
-            out = []
-            for i, node in enumerate(node_items):
-                res = probe_results[i] if i < len(probe_results) else {}
-                is_alive = 1 if res.get("alive") else 0
-                alive += is_alive
-                out.append((
-                    run_id, node["id"], is_alive, int(res.get("latency_ms") or 0),
-                    res.get("exit_ip"), str(res.get("error") or "")[:200], node_now,
-                ))
-            conn.executemany(
-                "INSERT OR REPLACE INTO node_results "
-                "(run_id, node_id, alive, latency_ms, exit_ip, error, checked_at) "
-                "VALUES (?,?,?,?,?,?,?)", out,
-            )
             checked += len(node_items)
+            alive = alive_base + node_alive
             conn.execute(
                 "UPDATE runs SET checked=?, alive=?, phase='node-geo', updated_at=? WHERE id=?",
-                (checked, alive, node_now, run_id),
+                (checked, alive, int(time.time() * 1000), run_id),
             )
             conn.commit()
             ensure_active()
@@ -1884,9 +1922,11 @@ class Handler(BaseHTTPRequestHandler):
             if ev is None or not RUN_LOCK.locked():
                 return self._json({"ok": False, "message": "当前没有检测任务"})
             if ev.is_set():
+                stop_current_probe()
                 return self._json({"ok": True, "message": "正在停止"})
             ev.set()
-            return self._json({"ok": True, "message": "已请求停止，当前批次结束后生效"})
+            stop_current_probe()
+            return self._json({"ok": True, "message": "已请求停止，正在终止当前检测"})
 
         if path == "/api/sources":
             body = self._body()

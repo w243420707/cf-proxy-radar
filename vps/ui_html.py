@@ -748,11 +748,15 @@ renderRoute();
 window.addEventListener('load',function(){setTimeout(function(){
   ['q','srcUrl','srcBulk'].forEach(function(id){var e=el(id);if(e)e.value='';});
 },500);});
-setInterval(function(){
-  if(S.view==='dashboard')loadState();
-  // 检测中停在代理页：第一页静默跟随刷新，边测边能看到新结果（翻页查看时不打扰）
-  else if(S.view==='proxies'&&S.active&&S.page===1)loadState().then(loadProxies);
-},20000);
+function schedulePoll(){
+  setTimeout(function(){
+    if(S.view==='dashboard')loadState();
+    // 检测中停在代理页：第一页静默跟随刷新，边测边能看到新结果（翻页查看时不打扰）
+    else if(S.view==='proxies'&&S.active&&S.page===1)loadState().then(loadProxies);
+    schedulePoll();
+  },S.active?5000:20000);
+}
+schedulePoll();
 """
 
 APP_HTML = (

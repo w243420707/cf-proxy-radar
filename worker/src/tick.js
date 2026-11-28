@@ -171,6 +171,7 @@ async function checkTick(env, run) {
 
   const deadline = Date.now() + CHECK_BUDGET_MS;
   const results = [];
+  const exitIps = [];
   let cursor = run.cursor;
   let alive = 0;
   for (const p of page) {
@@ -179,15 +180,37 @@ async function checkTick(env, run) {
       { proto: p.proto, host: p.host, port: p.port, username: p.username, password: p.password },
       { timeoutMs }
     );
-    results.push({
-      sql: 'INSERT OR REPLACE INTO run_results (run_id, proxy_id, alive, latency_ms, exit_ip, error, checked_at) VALUES (?,?,?,?,?,?,?)',
-      params: [run.id, p.id, res.alive ? 1 : 0, res.latencyMs, res.exitIp, res.error ? String(res.error).slice(0, 120) : null, Date.now()],
-    });
+    results.push([run.id, p.id, res.alive ? 1 : 0, res.latencyMs, res.exitIp, res.error ? String(res.error).slice(0, 120) : null, Date.now()]);
     cursor = p.id;
-    if (res.alive) alive += 1;
+    if (res.alive) {
+      alive += 1;
+      if (res.exitIp) exitIps.push(res.exitIp);
+    }
   }
 
-  if (results.length) await batch(env, results);
+  // 多行合并写入：14 行 × 7 列 = 98 个参数，把子请求数压到最低（免费版上限 50）
+  if (results.length) {
+    const statements = [];
+    for (let i = 0; i < results.length; i += 14) {
+      const part = results.slice(i, i + 14);
+      statements.push({
+        sql:
+          'INSERT OR REPLACE INTO run_results (run_id, proxy_id, alive, latency_ms, exit_ip, error, checked_at) VALUES ' +
+          part.map(() => '(?,?,?,?,?,?,?)').join(','),
+        params: part.flat(),
+      });
+    }
+    await batch(env, statements);
+  }
+
+  // 边检测边补归属地：每个 tick 最多 1 批，界面不用等到 geo 阶段才有地区
+  if (exitIps.length) {
+    try {
+      await fetchBatch(env, exitIps);
+    } catch (e) {
+      console.error('inline geo failed', e);
+    }
+  }
   await exec(
     env,
     'UPDATE runs SET cursor = ?, checked = checked + ?, alive = alive + ? WHERE id = ?',

@@ -3,21 +3,24 @@
 
 TOKENS = r"""
 :root{
-  --bg:#0b0b0c; --surface:#141416; --surface-2:#1c1c1f; --border:#2a2a2e;
-  --text:#ececec; --muted:#8a8a90; --accent:#7c6cf0; --accent-soft:#241f45;
-  --ok:#4fb477; --warn:#e0a34a; --bad:#e2655c;
+  color-scheme:dark;
+  --bg:#0b0b0c; --surface:#141416; --surface-2:#1c1c1f; --border:#33333a;
+  --text:#f2f2f3; --muted:#a2a2aa; --accent:#8b7cf6; --accent-soft:#241f45;
+  --ok:#5cc98a; --warn:#e8b05c; --bad:#ef7a70;
   --radius:10px; --radius-lg:14px;
   --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
   --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
 }
 html[data-theme="light"]{
+  color-scheme:light;
   --bg:#f6f6f7; --surface:#ffffff; --surface-2:#f0f0f2; --border:#dcdce0;
   --text:#141416; --muted:#5c5c63; --accent:#5b4cd6; --accent-soft:#ece9ff;
   --ok:#2f7d4f; --warn:#a86a12; --bad:#b83c33;
 }
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);font-size:14px;line-height:1.55;-webkit-font-smoothing:antialiased}
-button,input,select{font-family:inherit;font-size:13px;color:var(--text)}
+button,input,select,textarea{font-family:inherit;font-size:13px;color:var(--text)}
+::placeholder{color:var(--muted);opacity:1}
 button{cursor:pointer;border:1px solid var(--border);background:var(--surface-2);border-radius:8px;padding:7px 12px;transition:border-color .15s,background .15s}
 button:hover{border-color:var(--accent)}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:500}

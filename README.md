@@ -5,7 +5,7 @@
 
 | 方式 | 适合 | 状态 |
 |---|---|---|
-| **VPS 版（推荐）** | 有台 Linux 小鸡，想跑全量、想稳 | v2.3.8，单文件 Python，零第三方依赖 |
+| **VPS 版（推荐）** | 有台 Linux 小鸡，想跑全量、想稳 | v2.3.9，单文件 Python，零第三方依赖 |
 | Cloudflare Worker 版 | 没有服务器，只想白嫖 | v1.0.3，受免费额度限制，见下方说明 |
 
 ---
@@ -191,6 +191,8 @@ python3 /opt/proxypool/proxypool.py --data /opt/proxypool/data.db --reset-passwo
 ---
 
 ## 更新日志
+
+- **v2.3.9**（2026-11-29）：修暗色主题下部分文字看不清。`textarea` 之前没被显式设成正文色，占位符和灰色说明也偏暗；现在把 `textarea` 纳入统一文字色，暗色 `--muted` 从 `#8a8a90` 提到 `#a2a2aa`、正文提到 `#f2f2f3`、边框和强调色同步提亮，并补 `color-scheme` 让浏览器原生控件跟随主题。实测暗色下说明文字对比度约 6.7–7.8:1，明暗两套都过 WCAG AA。
 
 - **v2.3.8**（2026-11-29）：修「AI 翻译测试一直提示调用失败，但接口明明是好的」。根因是 Python 默认的 `Python-urllib` User-Agent 被 Cloudflare 按指纹拦掉，返回 403 `error code: 1010`，跟密钥无关。现在请求固定使用 `WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0` 作为 UA，并带 `Accept: application/json`；同时把真实错误显示出来（如 `HTTP 401 {"code":"INVALID_API_KEY"}`），不再只说「调用失败」。另外密钥粘贴时带 `Bearer ` 前缀会自动去掉，避免出现 `Bearer Bearer xxx`。
 

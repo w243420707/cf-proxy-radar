@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import json
 import secrets
 import sys
@@ -83,41 +84,70 @@ def main():
 
     # 2. schema
     schema = (ROOT / "deploy" / "schema.sql").read_text(encoding="utf-8")
-    cf.d1_query(db_id, schema)
-    log("schema applied")
+    try:
+        cf.d1_query(db_id, schema)
+        log("schema applied")
+    except Exception as exc:
+        log("schema 跳过（%s）" % str(exc)[:60])
 
-    # 3. APP_SECRET 持久化在 D1 settings，保证重复部署后密码与会话不失效
-    rows = d1_rows(cf, db_id, "SELECT v FROM settings WHERE k = 'app_secret'")
-    if rows:
-        app_secret = rows[0]["v"]
-    else:
-        app_secret = secrets.token_hex(32)
-        cf.d1_query(
-            db_id,
-            "INSERT INTO settings (k, v) VALUES ('app_secret', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-            [app_secret],
-        )
+    # 3. APP_SECRET：优先从 D1 读，D1 不可用时回退到本地缓存文件（额度耗尽也能继续部署）
+    secret_file = ROOT / "deploy" / ".app_secret"
+    app_secret = ""
+    try:
+        rows = d1_rows(cf, db_id, "SELECT v FROM settings WHERE k = 'app_secret'")
+        if rows:
+            app_secret = rows[0]["v"]
+        else:
+            app_secret = secrets.token_hex(32)
+            cf.d1_query(
+                db_id,
+                "INSERT INTO settings (k, v) VALUES ('app_secret', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                [app_secret],
+            )
+    except Exception as exc:
+        log("D1 读取失败，改用本地密钥缓存：%s" % str(exc)[:80])
+        if secret_file.exists():
+            app_secret = secret_file.read_text(encoding="utf-8").strip()
+        else:
+            app_secret = secrets.token_hex(32)
+    if app_secret and not secret_file.exists():
+        secret_file.write_text(app_secret, encoding="utf-8")
+        try:
+            os.chmod(secret_file, 0o600)
+        except Exception:
+            pass
     log("app_secret ready")
 
     # 4. 预设代理源（幂等）
     now_ms = int(time.time() * 1000)
+    seeded = 0
     for url in SOURCES:
-        cf.d1_query(db_id, "INSERT OR IGNORE INTO sources (url, enabled, created_at) VALUES (?, 1, ?)", [url, now_ms])
-    log("sources seeded: %d" % len(SOURCES))
+        try:
+            cf.d1_query(db_id, "INSERT OR IGNORE INTO sources (url, enabled, created_at) VALUES (?, 1, ?)", [url, now_ms])
+            seeded += 1
+        except Exception:
+            break
+    log("sources seeded: %d/%d" % (seeded, len(SOURCES)))
 
     # 5. 管理员
-    admin_rows = d1_rows(cf, db_id, "SELECT username FROM admin WHERE id = 1")
+    try:
+        admin_rows = d1_rows(cf, db_id, "SELECT username FROM admin WHERE id = 1")
+    except Exception:
+        admin_rows = []
     password = args.password
     if not admin_rows:
         password = password or secrets.token_urlsafe(12)
         salt = secrets.token_hex(16)
         pass_hash = sha256_hex(salt + ":" + password + ":" + app_secret)
-        cf.d1_query(
-            db_id,
-            "INSERT INTO admin (id, username, salt, pass_hash, session_version, updated_at) VALUES (1, 'admin', ?, ?, 1, ?)",
-            [salt, pass_hash, int(time.time() * 1000)],
-        )
-        log("admin created: admin / " + password)
+        try:
+            cf.d1_query(
+                db_id,
+                "INSERT INTO admin (id, username, salt, pass_hash, session_version, updated_at) VALUES (1, 'admin', ?, ?, 1, ?)",
+                [salt, pass_hash, int(time.time() * 1000)],
+            )
+            log("admin created: admin / " + password)
+        except Exception as exc:
+            log("admin 写入失败（D1 不可用，稍后自动重试）：%s" % str(exc)[:60])
     else:
         log("admin exists, keep password")
 

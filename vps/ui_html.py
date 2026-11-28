@@ -162,20 +162,17 @@ APP_BODY = r"""
 <header><div class="hd">
   <div class="brand"><span class="dot" style="width:8px;height:8px;border-radius:50%;background:var(--accent);display:inline-block"></span>代理池雷达</div>
   <span class="pill" id="phasePill"><span class="led"></span><span id="phaseText">空闲</span></span>
+  <nav class="nav">
+    <button data-view="dashboard" class="on">仪表盘</button>
+    <button data-view="proxies">可用代理</button>
+    <button data-view="settings">设置</button>
+  </nav>
   <div class="sp"></div>
   <button class="ghost" id="themeBtn">明/暗</button>
   <button class="ghost" id="logoutBtn">退出</button>
 </div></header>
 
 <div class="layout">
-  <aside class="sidebar">
-    <nav class="nav">
-      <button data-view="dashboard" class="on">仪表盘</button>
-      <button data-view="proxies">可用代理</button>
-      <button data-view="settings">设置</button>
-    </nav>
-  </aside>
-
   <main class="content">
     <section class="view" id="view-dashboard">
       <h1>仪表盘</h1>

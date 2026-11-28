@@ -91,20 +91,16 @@ header{position:sticky;top:0;z-index:30;background:color-mix(in srgb,var(--bg) 9
 .pill.run .led{background:var(--accent);animation:pulse 1.4s infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
 
-.layout{display:grid;grid-template-columns:206px minmax(0,1fr);max-width:1240px;margin:0 auto;min-height:calc(100vh - 57px)}
-.sidebar{border-right:1px solid var(--border);padding:18px 12px;position:sticky;top:57px;height:calc(100vh - 57px)}
-.nav{display:flex;flex-direction:column;gap:2px}
-.nav button{text-align:left;border:none;background:transparent;padding:9px 12px;border-radius:8px;color:var(--muted);font-size:13.5px}
+.layout{display:block}
+.nav{display:flex;gap:2px;margin-left:4px}
+.nav button{border:none;background:transparent;padding:7px 12px;border-radius:8px;color:var(--muted);font-size:13.5px}
 .nav button:hover{background:var(--surface-2);color:var(--text)}
 .nav button.on{background:var(--accent-soft);color:var(--text);font-weight:500}
-.nav .sec{font-size:11px;color:var(--muted);padding:16px 12px 6px;letter-spacing:.04em}
-.content{padding:24px 26px 90px;min-width:0}
+.content{max-width:1240px;margin:0 auto;padding:26px 26px 90px;min-width:0}
 @media(max-width:820px){
-  .layout{grid-template-columns:1fr}
-  .sidebar{position:sticky;top:57px;height:auto;border-right:none;border-bottom:1px solid var(--border);padding:8px 12px;background:var(--bg);z-index:20}
-  .nav{flex-direction:row;overflow:auto}
-  .nav .sec{display:none}
-  .nav button{white-space:nowrap;padding:8px 10px}
+  .hd{flex-wrap:wrap;row-gap:8px}
+  .nav{order:3;width:100%;margin:0;overflow:auto}
+  .nav button{white-space:nowrap;padding:7px 10px}
   .content{padding:18px 14px 70px}
 }
 
@@ -175,20 +171,17 @@ function APP_BODY() {
 <header><div class="hd">
   <div class="brand"><span class="dot" style="width:8px;height:8px;border-radius:50%;background:var(--accent);display:inline-block"></span>代理池雷达</div>
   <span class="pill" id="phasePill"><span class="led"></span><span id="phaseText">空闲</span></span>
+  <nav class="nav">
+    <button data-view="dashboard" class="on">仪表盘</button>
+    <button data-view="proxies">可用代理</button>
+    <button data-view="settings">设置</button>
+  </nav>
   <div class="sp"></div>
   <button class="ghost" id="themeBtn">明/暗</button>
   <button class="ghost" id="logoutBtn">退出</button>
 </div></header>
 
 <div class="layout">
-  <aside class="sidebar">
-    <nav class="nav">
-      <button data-view="dashboard" class="on">仪表盘</button>
-      <button data-view="proxies">可用代理</button>
-      <button data-view="settings">设置</button>
-    </nav>
-  </aside>
-
   <main class="content">
 
     <section class="view" id="view-dashboard">

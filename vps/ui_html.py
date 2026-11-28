@@ -23,8 +23,9 @@ button:hover{border-color:var(--accent)}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:500}
 button.ghost{background:transparent}
 button:disabled{opacity:.45;cursor:not-allowed}
-input,select{background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:7px 10px;outline:none}
-input:focus,select:focus{border-color:var(--accent)}
+input,select,textarea{background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:7px 10px;outline:none}
+input:focus,select:focus,textarea:focus{border-color:var(--accent)}
+textarea{font-family:var(--mono);font-size:12px;line-height:1.6}
 a{color:var(--accent)}
 .mono{font-family:var(--mono);font-size:12.5px}
 .muted{color:var(--muted)}
@@ -246,10 +247,15 @@ APP_BODY = r"""
       </div>
       <div class="panel" id="tab-sources">
         <div class="row">
-          <input id="srcUrl" placeholder="https://cdn.jsdelivr.net/gh/.../data.txt" style="flex:1;min-width:240px">
+          <input id="srcUrl" name="ppr_source_box" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" placeholder="https://cdn.jsdelivr.net/gh/.../data.txt" style="flex:1;min-width:240px">
           <button class="primary" id="srcAdd">添加源</button>
         </div>
-        <div id="srcList" style="margin-top:6px"></div>
+        <div class="bulk" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border)">
+          <div class="muted" style="font-size:12.5px;margin-bottom:7px">批量导入：一行一个链接，空行和 # 开头的行会跳过</div>
+          <textarea id="srcBulk" name="ppr_source_bulk" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" rows="4" placeholder="https://example.com/sub/1&#10;https://example.com/sub/2&#10;https://example.com/all.txt" style="width:100%;resize:vertical"></textarea>
+          <div class="row" style="margin-top:8px"><button id="srcBulkAdd">批量导入</button><span class="muted" style="font-size:12px">已存在的链接会自动跳过，不会重复添加</span></div>
+        </div>
+        <div id="srcList" style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border)"></div>
       </div>
       <div class="panel hide" id="tab-params">
         <div class="row"><span class="lab">单条超时 (ms)</span><input id="timeoutMs" type="number" min="500" max="10000" step="500" style="width:110px"><button id="saveTimeout">保存</button></div>
@@ -583,6 +589,18 @@ el('srcAdd').onclick=function(){
   api('/api/sources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u})})
     .then(function(d){if(d.error){toast(d.error);return;}el('srcUrl').value='';toast('已添加');loadSources();});
 };
+el('srcBulkAdd').onclick=function(){
+  var text=el('srcBulk').value;if(!text.trim()){toast('请先粘贴链接');return;}
+  var btn=el('srcBulkAdd');btn.disabled=true;
+  api('/api/sources/batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:text})})
+    .then(function(d){
+      btn.disabled=false;
+      if(d.error){toast(d.error);return;}
+      el('srcBulk').value='';
+      toast('导入完成：新增 '+d.added+' 条，共 '+d.total+' 条有效链接');
+      loadSources();
+    }).catch(function(){btn.disabled=false;toast('导入失败');});
+};
 el('saveTimeout').onclick=function(){
   api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({timeoutMs:Number(el('timeoutMs').value)})})
     .then(function(){toast('已保存');});
@@ -609,9 +627,11 @@ try{var saved=localStorage.getItem('ppr-theme');if(saved)document.documentElemen
 
 window.addEventListener('hashchange',renderRoute);
 renderRoute();
-// 浏览器 / 密码管理器常把登录账号塞进这个搜索框。autocomplete 之外再兜底：
-// 页面就绪 500ms 内清空一次，这时人还没来得及输入搜索词。
-window.addEventListener('load',function(){setTimeout(function(){el('q').value='';},500);});
+// 浏览器 / 密码管理器常把登录账号塞进普通文本输入框。autocomplete 之外再兜底：
+// 页面就绪 500ms 内清空一次，这时人还没来得及输入。
+window.addEventListener('load',function(){setTimeout(function(){
+  ['q','srcUrl','srcBulk'].forEach(function(id){var e=el(id);if(e)e.value='';});
+},500);});
 setInterval(function(){
   if(S.view==='dashboard')loadState();
   // 检测中停在代理页：第一页静默跟随刷新，边测边能看到新结果（翻页查看时不打扰）

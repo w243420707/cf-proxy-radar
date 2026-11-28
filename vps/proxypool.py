@@ -37,7 +37,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.2.5"
+VERSION = "2.2.6"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -1558,6 +1558,29 @@ class Handler(BaseHTTPRequestHandler):
             )
             self.conn.commit()
             return self._json({"ok": True})
+
+        if path == "/api/sources/batch":
+            # 批量导入：一行一个链接，一次请求写完；空行 / 注释 / 非 http(s) 跳过。
+            body = self._body()
+            text = str(body.get("text", ""))
+            urls, seen = [], set()
+            for line in text.splitlines():
+                u = line.strip()
+                if not u or u.startswith("#") or not re.match(r"^https?://", u):
+                    continue
+                if u not in seen:
+                    seen.add(u)
+                    urls.append(u)
+            now = int(time.time() * 1000)
+            added = 0
+            for u in urls:
+                cur = self.conn.execute(
+                    "INSERT OR IGNORE INTO sources (url, enabled, created_at) VALUES (?,1,?)",
+                    (u, now),
+                )
+                added += cur.rowcount
+            self.conn.commit()
+            return self._json({"ok": True, "added": added, "total": len(urls)})
 
         if path == "/api/settings":
             body = self._body()

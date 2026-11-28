@@ -66,9 +66,7 @@ export async function handleApi(request, env, url) {
   if (path === '/api/state') {
     const active = await one(env, "SELECT * FROM runs WHERE phase NOT IN ('done','error') ORDER BY id DESC LIMIT 1");
     const last = await latestRun(env);
-    const totals = await one(env, 'SELECT COUNT(*) AS c FROM proxies');
-    // 检测进行中也要能看：优先用当前轮，没有当前轮才回退到上一轮
-    const runId = active ? active.id : last ? last.id : 0;
+    const runId = (last ? last.id : 0);
     let summary = [];
     if (runId) {
       summary = await q(
@@ -76,24 +74,13 @@ export async function handleApi(request, env, url) {
         'SELECT country_code, country, proto, alive, cnt FROM run_summary WHERE run_id = ? ORDER BY alive DESC, cnt DESC',
         [runId]
       );
-      if (!summary.length) {
-        // 尚未 finalize：直接对结果表做实时聚合
-        summary = await q(
-          env,
-          "SELECT COALESCE(g.country_code,'UNKNOWN') AS country_code, COALESCE(g.country,'未知') AS country, " +
-            'p.proto AS proto, r.alive AS alive, COUNT(*) AS cnt ' +
-            'FROM run_results r JOIN proxies p ON p.id = r.proxy_id LEFT JOIN ip_geo g ON g.ip = r.exit_ip ' +
-            'WHERE r.run_id = ? GROUP BY 1, 2, 3, 4 ORDER BY alive DESC, cnt DESC',
-          [runId]
-        );
-      }
     }
     return json({
       active,
       last,
       runId,
       live: !!active,
-      proxyTotal: totals?.c || 0,
+      proxyTotal: last ? last.total : 0,
       scheduleHour: Number(await getSetting(env, 'schedule_hour', '18')),
       timeoutMs: Number(await getSetting(env, 'timeout_ms', '3000')),
       summary,

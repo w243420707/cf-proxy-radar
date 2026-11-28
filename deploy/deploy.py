@@ -27,7 +27,18 @@ HOSTNAME = "proxytest.114431.xyz"
 ZONE_NAME = "114431.xyz"
 CRON = "* * * * *"
 MODULES = ["index.js", "api.js", "auth.js", "checker.js", "db.js", "geo.js", "tick.js", "ui.js"]
-DEFAULT_SOURCE = "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/all/data.txt"
+SOURCES = [
+    # 纯文本（带协议前缀）
+    "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/all/data.txt",
+    "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/all-proxies.txt",
+    "https://raw.githubusercontent.com/maximilianfeix/free-proxy-list/main/all.txt",
+    "https://raw.githubusercontent.com/solproxy/sol-free-proxy-list/main/all.txt",
+    # CSV（ip,port,type,...）
+    "https://raw.githubusercontent.com/Thordata/awesome-free-proxy-list/refs/heads/main/proxies/all.csv",
+    # JSON API
+    "https://proxy.syndrid.com/api/v2/proxies?limit=250",
+    "https://roundproxies.com/api/get-free-proxies/?limit=100000&page=1&sort_by=lastChecked&sort_type=desc",
+]
 
 
 def log(msg):
@@ -88,12 +99,11 @@ def main():
         )
     log("app_secret ready")
 
-    # 4. 默认源
-    cf.d1_query(
-        db_id,
-        "INSERT OR IGNORE INTO sources (url, enabled, created_at) VALUES (?, 1, ?)",
-        [DEFAULT_SOURCE, int(time.time() * 1000)],
-    )
+    # 4. 预设代理源（幂等）
+    now_ms = int(time.time() * 1000)
+    for url in SOURCES:
+        cf.d1_query(db_id, "INSERT OR IGNORE INTO sources (url, enabled, created_at) VALUES (?, 1, ?)", [url, now_ms])
+    log("sources seeded: %d" % len(SOURCES))
 
     # 5. 管理员
     admin_rows = d1_rows(cf, db_id, "SELECT username FROM admin WHERE id = 1")

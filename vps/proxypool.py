@@ -1,0 +1,941 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Proxy Pool Radar · VPS 版
+
+单文件服务：SQLite 存储 + 内置 WebUI + 每日定时检测 + 四协议串行探测。
+仅依赖 Python 3.9+ 标准库，不需要 pip 安装任何东西。
+
+用法：
+    python3 proxypool.py --port 8787 --data /opt/proxypool/data.db
+    python3 proxypool.py --reset-password
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import socket
+import sqlite3
+import struct
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+VERSION = "2.0.0"
+COOKIE = "ppr_session"
+SESSION_TTL = 7 * 24 * 3600
+IP_RE = re.compile(r"^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$")
+
+# 探测目标：必须是稳定、非 Cloudflare、支持明文 HTTP 的站点
+TARGETS = [
+    ("ifconfig.me", 80, "/ip"),
+    ("checkip.amazonaws.com", 80, "/"),
+    ("ip-api.com", 80, "/line/?fields=query"),
+]
+
+DEFAULT_SOURCE = "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/all/data.txt"
+
+DB_LOCK = threading.Lock()
+RUN_LOCK = threading.Lock()
+RUNNING = {"thread": None}
+
+
+# ---------------------------------------------------------------- 数据库
+def db_connect(path):
+    conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
+
+def init_db(conn):
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS sources (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          url TEXT NOT NULL UNIQUE,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS proxies (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          proto TEXT NOT NULL,
+          host TEXT NOT NULL,
+          port INTEGER NOT NULL,
+          username TEXT NOT NULL DEFAULT '',
+          password TEXT NOT NULL DEFAULT '',
+          first_seen INTEGER NOT NULL,
+          last_seen INTEGER NOT NULL,
+          UNIQUE (proto, host, port, username)
+        );
+        CREATE INDEX IF NOT EXISTS idx_proxies_seen ON proxies(last_seen DESC);
+        CREATE TABLE IF NOT EXISTS runs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          started_at INTEGER NOT NULL,
+          finished_at INTEGER,
+          phase TEXT NOT NULL DEFAULT 'ingest',
+          total INTEGER NOT NULL DEFAULT 0,
+          checked INTEGER NOT NULL DEFAULT 0,
+          alive INTEGER NOT NULL DEFAULT 0,
+          note TEXT
+        );
+        CREATE TABLE IF NOT EXISTS run_results (
+          run_id INTEGER NOT NULL,
+          proxy_id INTEGER NOT NULL,
+          alive INTEGER NOT NULL DEFAULT 0,
+          latency_ms INTEGER,
+          exit_ip TEXT,
+          error TEXT,
+          checked_at INTEGER,
+          PRIMARY KEY (run_id, proxy_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_results_alive ON run_results(run_id, alive);
+        CREATE TABLE IF NOT EXISTS ip_geo (
+          ip TEXT PRIMARY KEY,
+          country_code TEXT NOT NULL DEFAULT 'UNKNOWN',
+          country TEXT NOT NULL DEFAULT '未知',
+          isp TEXT NOT NULL DEFAULT '',
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS run_summary (
+          run_id INTEGER NOT NULL,
+          country_code TEXT NOT NULL,
+          country TEXT NOT NULL DEFAULT '未知',
+          proto TEXT NOT NULL,
+          alive INTEGER NOT NULL,
+          cnt INTEGER NOT NULL,
+          PRIMARY KEY (run_id, country_code, proto, alive)
+        );
+        CREATE TABLE IF NOT EXISTS login_attempts (bucket INTEGER PRIMARY KEY, fails INTEGER NOT NULL DEFAULT 0);
+        """
+    )
+    conn.commit()
+
+
+def get_setting(conn, key, default=None):
+    row = conn.execute("SELECT v FROM settings WHERE k = ?", (key,)).fetchone()
+    return row["v"] if row else default
+
+
+def set_setting(conn, key, value):
+    conn.execute(
+        "INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        (key, str(value)),
+    )
+    conn.commit()
+
+
+# ---------------------------------------------------------------- 认证
+def hash_password(password, salt, secret):
+    return hashlib.pbkdf2_hmac("sha256", (salt + password + secret).encode(), salt.encode(), 120000).hex()
+
+
+def sign_session(payload, secret):
+    body = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
+    sig = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+    return body + "." + sig
+
+
+def verify_session(token, secret):
+    if not token or "." not in token:
+        return None
+    body, sig = token.rsplit(".", 1)
+    expect = hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expect):
+        return None
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+    except Exception:
+        return None
+    if not payload.get("exp") or payload["exp"] < int(time.time()):
+        return None
+    return payload
+
+
+# ---------------------------------------------------------------- 代理探测
+def _recv_until(sock, marker, deadline, cap=16384):
+    buf = b""
+    while marker not in buf:
+        if len(buf) > cap:
+            raise RuntimeError("response too large")
+        remain = deadline - time.time()
+        if remain <= 0:
+            raise RuntimeError("timeout:read")
+        sock.settimeout(remain)
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+
+def _recv_all(sock, deadline, cap=32768):
+    buf = b""
+    while True:
+        remain = deadline - time.time()
+        if remain <= 0:
+            break
+        sock.settimeout(remain)
+        try:
+            chunk = sock.recv(4096)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        if len(buf) > cap:
+            break
+    return buf
+
+
+def _parse_http(raw):
+    text = raw.decode("latin-1", "replace")
+    sep = text.find("\r\n\r\n")
+    if sep < 0:
+        return None, ""
+    head = text[:sep]
+    m = re.match(r"^HTTP/1\.[01]\s+(\d{3})", head)
+    if not m:
+        return None, ""
+    return int(m.group(1)), text[sep + 4 :]
+
+
+def _extract_ip(body):
+    s = body.strip()
+    if IP_RE.match(s.split("\n")[0].strip()):
+        return s.split("\n")[0].strip()
+    m = re.search(r'"ip"\s*:\s*"([^"]+)"', s)
+    if m and IP_RE.match(m.group(1)):
+        return m.group(1)
+    first = s.split()[0] if s.split() else ""
+    return first if IP_RE.match(first) else None
+
+
+def _socks5_handshake(sock, proxy, target, deadline):
+    methods = b"\x05\x02\x00\x02" if proxy["username"] else b"\x05\x01\x00"
+    sock.sendall(methods)
+    head = _recv_until(sock, b"", deadline) if False else sock.recv(2)
+    if len(head) < 2 or head[0] != 5:
+        raise RuntimeError("not socks5")
+    if head[1] == 0xFF:
+        raise RuntimeError("socks5 auth rejected")
+    if head[1] == 0x02:
+        u = proxy["username"].encode()
+        p = proxy["password"].encode()
+        sock.sendall(bytes([1, len(u)]) + u + bytes([len(p)]) + p)
+        ar = sock.recv(2)
+        if len(ar) < 2 or ar[1] != 0:
+            raise RuntimeError("socks5 auth failed")
+    host = target[0].encode()
+    req = bytes([5, 1, 0, 3, len(host)]) + host + struct.pack("!H", target[1])
+    sock.sendall(req)
+    rep = sock.recv(4)
+    if len(rep) < 4 or rep[1] != 0:
+        raise RuntimeError("socks5 connect rejected")
+    atyp = rep[3]
+    if atyp == 1:
+        sock.recv(4 + 2)
+    elif atyp == 4:
+        sock.recv(16 + 2)
+    else:
+        ln = sock.recv(1)[0]
+        sock.recv(ln + 2)
+
+
+def _socks4_handshake(sock, proxy, target, deadline):
+    host = target[0].encode()
+    req = bytes([4, 1]) + struct.pack("!H", target[1]) + bytes([0, 0, 0, 1]) + b"\x00" + host + b"\x00"
+    sock.sendall(req)
+    rep = sock.recv(8)
+    if len(rep) < 8 or rep[1] != 0x5A:
+        raise RuntimeError("socks4 rejected")
+
+
+def _attempt(proxy, target, timeout):
+    deadline = time.time() + timeout
+    sock = socket.create_connection((proxy["host"], proxy["port"]), timeout=timeout)
+    try:
+        proto = proxy["proto"]
+        if proto == "socks5":
+            _socks5_handshake(sock, proxy, target, deadline)
+        elif proto == "socks4":
+            _socks4_handshake(sock, proxy, target, deadline)
+        elif proto == "https":
+            authority = "%s:%d" % (target[0], target[1])
+            sock.sendall(
+                ("CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Connection: keep-alive\r\n\r\n" % (authority, authority)).encode()
+            )
+            head = _recv_until(sock, b"\r\n\r\n", deadline)
+            if not re.match(rb"^HTTP/1\.[01] 2\d\d", head):
+                raise RuntimeError("proxy refused tunnel")
+
+        if proto == "http":
+            req = (
+                "GET http://%s%s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+                % (target[0], target[2], target[0])
+            )
+        else:
+            req = (
+                "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+                % (target[2], target[0])
+            )
+        sock.sendall(req.encode())
+        raw = _recv_all(sock, deadline)
+        status, body = _parse_http(raw)
+        if status is None:
+            raise RuntimeError("bad http response")
+        ip = _extract_ip(body)
+        if not ip:
+            raise RuntimeError("no ip in body")
+        return ip
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def check_proxy(proxy, timeout=3.0):
+    started = time.time()
+    last = None
+    for target in TARGETS:
+        attempt_start = time.time()
+        try:
+            ip = _attempt(proxy, target, timeout)
+            return {
+                "alive": True,
+                "latency_ms": int((time.time() - attempt_start) * 1000),
+                "exit_ip": ip,
+                "error": None,
+            }
+        except Exception as exc:
+            last = str(exc) or exc.__class__.__name__
+    return {
+        "alive": False,
+        "latency_ms": int((time.time() - started) * 1000),
+        "exit_ip": None,
+        "error": last,
+    }
+
+
+SCHEMES = {"http": "http", "https": "https", "socks4": "socks4", "socks4a": "socks4", "socks5": "socks5", "socks": "socks5"}
+
+
+def is_private_host(host):
+    if not host:
+        return True
+    if host in ("localhost",) or host.endswith(".local"):
+        return True
+    if not IP_RE.match(host):
+        return False
+    a, b = (int(x) for x in host.split(".")[:2])
+    if a in (0, 10, 127):
+        return True
+    if a == 172 and 16 <= b <= 31:
+        return True
+    if a == 192 and b == 168:
+        return True
+    if a == 169 and b == 254:
+        return True
+    if a == 100 and 64 <= b <= 127:
+        return True
+    return False
+
+
+def parse_line(line):
+    line = line.strip()
+    if not line or line.startswith("#") or line.startswith("//"):
+        return None
+    proto = None
+    rest = line
+    if "://" in line:
+        scheme, rest = line.split("://", 1)
+        proto = SCHEMES.get(scheme.lower())
+        if not proto:
+            return None
+    rest = rest.split("/")[0].strip()
+    username = password = ""
+    if "@" in rest:
+        cred, rest = rest.rsplit("@", 1)
+        if ":" in cred:
+            username, password = cred.split(":", 1)
+        else:
+            username = cred
+    parts = rest.split(":")
+    if len(parts) == 2:
+        host, port = parts
+    elif len(parts) >= 4:
+        host, port, username, password = parts[0], parts[1], parts[2], ":".join(parts[3:])
+    else:
+        return None
+    try:
+        port = int(port)
+    except ValueError:
+        return None
+    if not host or not (0 < port < 65536) or port == 25:
+        return None
+    if is_private_host(host):
+        return None
+    return {
+        "proto": proto or "http",
+        "host": host.lower(),
+        "port": port,
+        "username": username or "",
+        "password": password or "",
+    }
+
+
+# ---------------------------------------------------------------- 归属地
+def geo_lookup(ips, conn):
+    """返回 {ip: {cc, country, isp}}，命中缓存的不再请求。"""
+    ips = [ip for ip in dict.fromkeys(ips) if ip]
+    if not ips:
+        return {}
+    out = {}
+    marks = ",".join("?" * len(ips))
+    for row in conn.execute(
+        "SELECT ip, country_code, country, isp FROM ip_geo WHERE ip IN (%s)" % marks, ips
+    ):
+        out[row["ip"]] = {"cc": row["country_code"], "country": row["country"], "isp": row["isp"]}
+
+    pending = [ip for ip in ips if ip not in out]
+    for i in range(0, len(pending), 100):
+        batch = pending[i : i + 100]
+        try:
+            body = json.dumps([{"query": ip, "fields": "status,country,countryCode,isp,query"} for ip in batch]).encode()
+            req = urllib.request.Request(
+                "http://ip-api.com/batch", data=body, headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                rows = json.loads(resp.read().decode())
+            for row, ip in zip(rows, batch):
+                if row.get("status") == "success":
+                    out[ip] = {
+                        "cc": row.get("countryCode") or "UNKNOWN",
+                        "country": row.get("country") or "未知",
+                        "isp": row.get("isp") or "",
+                    }
+        except Exception:
+            pass
+        time.sleep(4.2)
+
+    now = int(time.time() * 1000)
+    for ip, g in out.items():
+        conn.execute(
+            "INSERT INTO ip_geo (ip, country_code, country, isp, updated_at) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(ip) DO UPDATE SET country_code=excluded.country_code, country=excluded.country, isp=excluded.isp, updated_at=excluded.updated_at",
+            (ip, g["cc"], g["country"], g["isp"], now),
+        )
+    conn.commit()
+    return out
+
+
+# ---------------------------------------------------------------- 检测流程
+def run_pipeline(conn, reason="manual"):
+    started = int(time.time() * 1000)
+    cur = conn.execute(
+        "INSERT INTO runs (started_at, phase, note) VALUES (?, 'ingest', ?)", (started, reason)
+    )
+    conn.commit()
+    run_id = cur.lastrowid
+    timeout = float(get_setting(conn, "timeout_ms", "3000")) / 1000.0
+
+    try:
+        # --- ingest
+        sources = [r["url"] for r in conn.execute("SELECT url FROM sources WHERE enabled = 1")]
+        seen = 0
+        for url in sources:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "proxypool/2.0"})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    text = resp.read().decode("utf-8", "replace")
+            except Exception:
+                continue
+            rows = []
+            now = int(time.time() * 1000)
+            for line in text.splitlines():
+                item = parse_line(line)
+                if not item:
+                    continue
+                rows.append((item["proto"], item["host"], item["port"], item["username"], item["password"], now, now))
+            if rows:
+                conn.executemany(
+                    "INSERT INTO proxies (proto, host, port, username, password, first_seen, last_seen) "
+                    "VALUES (?,?,?,?,?,?,?) ON CONFLICT(proto, host, port, username) "
+                    "DO UPDATE SET last_seen=excluded.last_seen, password=excluded.password",
+                    rows,
+                )
+                conn.commit()
+                seen += len(rows)
+
+        total = conn.execute("SELECT COUNT(*) c FROM proxies WHERE last_seen >= ?", (started,)).fetchone()["c"]
+        conn.execute("UPDATE runs SET phase='check', total=? WHERE id=?", (total, run_id))
+        conn.commit()
+
+        # --- check（串行）
+        alive = checked = 0
+        rows = conn.execute(
+            "SELECT id, proto, host, port, username, password FROM proxies WHERE last_seen >= ? ORDER BY id",
+            (started,),
+        ).fetchall()
+        for row in rows:
+            res = check_proxy(dict(row), timeout)
+            conn.execute(
+                "INSERT OR REPLACE INTO run_results (run_id, proxy_id, alive, latency_ms, exit_ip, error, checked_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (run_id, row["id"], 1 if res["alive"] else 0, res["latency_ms"], res["exit_ip"], res["error"], int(time.time() * 1000)),
+            )
+            checked += 1
+            if res["alive"]:
+                alive += 1
+            if checked % 20 == 0:
+                conn.execute("UPDATE runs SET checked=?, alive=? WHERE id=?", (checked, alive, run_id))
+                conn.commit()
+        conn.execute("UPDATE runs SET checked=?, alive=?, phase='geo' WHERE id=?", (checked, alive, run_id))
+        conn.commit()
+
+        # --- geo
+        ips = [
+            r["exit_ip"]
+            for r in conn.execute(
+                "SELECT DISTINCT exit_ip FROM run_results WHERE run_id=? AND alive=1 AND exit_ip IS NOT NULL", (run_id,)
+            )
+        ]
+        geo_lookup(ips, conn)
+        conn.execute("UPDATE runs SET phase='finalize' WHERE id=?", (run_id,))
+        conn.commit()
+
+        # --- finalize
+        conn.execute("DELETE FROM run_summary WHERE run_id=?", (run_id,))
+        conn.execute(
+            "INSERT INTO run_summary (run_id, country_code, country, proto, alive, cnt) "
+            "SELECT ?, COALESCE(g.country_code,'UNKNOWN'), COALESCE(g.country,'未知'), p.proto, r.alive, COUNT(*) "
+            "FROM run_results r JOIN proxies p ON p.id=r.proxy_id LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
+            "WHERE r.run_id=? GROUP BY 1,2,3,4",
+            (run_id, run_id),
+        )
+        conn.execute("UPDATE runs SET phase='done', finished_at=? WHERE id=?", (int(time.time() * 1000), run_id))
+        conn.commit()
+        prune(conn)
+        return run_id
+    except Exception as exc:
+        conn.execute(
+            "UPDATE runs SET phase='error', finished_at=?, note=? WHERE id=?",
+            (int(time.time() * 1000), str(exc)[:200], run_id),
+        )
+        conn.commit()
+        return run_id
+
+
+def prune(conn, keep=14):
+    rows = conn.execute("SELECT id FROM runs WHERE phase='done' ORDER BY id DESC LIMIT 100 OFFSET ?", (keep,)).fetchall()
+    for row in rows:
+        rid = row["id"]
+        conn.execute("DELETE FROM run_results WHERE run_id=?", (rid,))
+        conn.execute("DELETE FROM run_summary WHERE run_id=?", (rid,))
+    conn.commit()
+
+
+def start_run_async(conn, reason="manual"):
+    if RUN_LOCK.locked():
+        return False
+    def worker():
+        with RUN_LOCK:
+            run_pipeline(conn, reason)
+    RUNNING["thread"] = threading.Thread(target=worker, daemon=True)
+    RUNNING["thread"].start()
+    return True
+
+
+def scheduler(conn):
+    while True:
+        try:
+            hour = int(get_setting(conn, "schedule_hour", "2"))
+            today = time.strftime("%Y-%m-%d")
+            if get_setting(conn, "last_run_day", "") != today and time.localtime().tm_hour >= hour:
+                set_setting(conn, "last_run_day", today)
+                start_run_async(conn, "schedule")
+        except Exception:
+            pass
+        time.sleep(30)
+
+
+# ---------------------------------------------------------------- WebUI
+from ui_html import LOGIN_HTML, APP_HTML  # noqa: E402
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ProxyPoolRadar/" + VERSION
+    conn = None
+    secret = ""
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    # ---------- helpers
+    def _send(self, code, body=b"", ctype="text/plain; charset=utf-8", extra=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _json(self, data, code=200, extra=None):
+        self._send(code, json.dumps(data, ensure_ascii=False), "application/json; charset=utf-8", extra)
+
+    def _cookie(self):
+        raw = self.headers.get("Cookie", "")
+        for part in raw.split(";"):
+            if "=" in part:
+                k, v = part.strip().split("=", 1)
+                if k == COOKIE:
+                    return v
+        return None
+
+    def _session(self):
+        payload = verify_session(self._cookie(), self.secret)
+        if not payload:
+            return None
+        row = self.conn.execute("SELECT v FROM settings WHERE k='session_version'").fetchone()
+        version = int(row["v"]) if row else 1
+        return payload if payload.get("v") == version else None
+
+    def _body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if not length:
+            return {}
+        try:
+            return json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            return {}
+
+    # ---------- routes
+    def do_GET(self):
+        url = urlparse(self.path)
+        path = url.path
+        qs = parse_qs(url.query)
+
+        if path in ("/", "/login"):
+            if self._session():
+                return self._send(200, APP_HTML, "text/html; charset=utf-8")
+            return self._send(200, LOGIN_HTML, "text/html; charset=utf-8")
+
+        if path == "/all.txt" or re.match(r"^/[A-Za-z]{2}\.txt$", path):
+            cc = None if path == "/all.txt" else path[1:3].upper()
+            run = self.conn.execute("SELECT MAX(id) AS rid FROM runs WHERE phase='done'").fetchone()
+            rid = run["rid"] if run else None
+            lines = []
+            if rid:
+                sql = (
+                    "SELECT p.proto, p.host, p.port, p.username, p.password FROM run_results r "
+                    "JOIN proxies p ON p.id=r.proxy_id LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
+                    "WHERE r.run_id=? AND r.alive=1"
+                )
+                params = [rid]
+                if cc:
+                    sql += " AND g.country_code=?"
+                    params.append(cc)
+                sql += " ORDER BY r.latency_ms ASC LIMIT 5000"
+                for row in self.conn.execute(sql, params):
+                    auth = "%s:%s@" % (row["username"], row["password"]) if row["username"] else ""
+                    lines.append("%s://%s%s:%d" % (row["proto"], auth, row["host"], row["port"]))
+            return self._send(200, "\n".join(lines), "text/plain; charset=utf-8")
+
+        if path.startswith("/api/"):
+            return self._api_get(path, qs)
+
+        return self._send(404, "Not Found")
+
+    def do_POST(self):
+        url = urlparse(self.path)
+        path = url.path
+        if not path.startswith("/api/"):
+            return self._send(404, "Not Found")
+        return self._api_post(path)
+
+    def _api_get(self, path, qs):
+        if not self._session():
+            return self._json({"error": "未登录"}, 401)
+
+        if path == "/api/state":
+            active = self.conn.execute(
+                "SELECT * FROM runs WHERE phase NOT IN ('done','error') ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            last = self.conn.execute("SELECT * FROM runs WHERE phase='done' ORDER BY id DESC LIMIT 1").fetchone()
+            rid = last["id"] if last else 0
+            summary = []
+            if rid:
+                summary = [
+                    dict(r)
+                    for r in self.conn.execute(
+                        "SELECT country_code, country, proto, alive, cnt FROM run_summary WHERE run_id=? "
+                        "ORDER BY alive DESC, cnt DESC",
+                        (rid,),
+                    )
+                ]
+            return self._json(
+                {
+                    "active": dict(active) if active else None,
+                    "last": dict(last) if last else None,
+                    "runId": rid,
+                    "proxyTotal": last["total"] if last else 0,
+                    "scheduleHour": int(get_setting(self.conn, "schedule_hour", "2")),
+                    "timeoutMs": int(get_setting(self.conn, "timeout_ms", "3000")),
+                    "summary": summary,
+                    "now": int(time.time() * 1000),
+                }
+            )
+
+        if path == "/api/proxies":
+            rid = int(qs.get("run", ["0"])[0] or 0)
+            if not rid:
+                row = self.conn.execute("SELECT MAX(id) AS rid FROM runs WHERE phase='done'").fetchone()
+                rid = row["rid"] or 0
+            page = max(1, int(qs.get("page", ["1"])[0]))
+            size = min(200, max(10, int(qs.get("size", ["50"])[0])))
+            country = qs.get("country", [""])[0]
+            proto = qs.get("proto", [""])[0]
+            search = qs.get("q", [""])[0].strip()
+            alive_only = qs.get("alive", ["1"])[0] != "0"
+
+            where = ["r.run_id = ?"]
+            params = [rid]
+            if alive_only:
+                where.append("r.alive = 1")
+            if country:
+                where.append("COALESCE(g.country_code,'UNKNOWN') = ?")
+                params.append(country)
+            if proto:
+                where.append("p.proto = ?")
+                params.append(proto)
+            if search:
+                where.append("(p.host LIKE ? OR CAST(p.port AS TEXT) LIKE ?)")
+                params.extend(["%" + search + "%", "%" + search + "%"])
+            clause = " AND ".join(where)
+            total = self.conn.execute(
+                "SELECT COUNT(*) c FROM run_results r JOIN proxies p ON p.id=r.proxy_id "
+                "LEFT JOIN ip_geo g ON g.ip=r.exit_ip WHERE " + clause,
+                params,
+            ).fetchone()["c"]
+            rows = [
+                dict(r)
+                for r in self.conn.execute(
+                    "SELECT p.proto, p.host, p.port, p.username, p.password, r.alive, r.latency_ms, r.exit_ip, "
+                    "COALESCE(g.country_code,'UNKNOWN') AS country_code, COALESCE(g.country,'未知') AS country "
+                    "FROM run_results r JOIN proxies p ON p.id=r.proxy_id LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
+                    "WHERE " + clause + " ORDER BY r.alive DESC, r.latency_ms ASC LIMIT ? OFFSET ?",
+                    params + [size, (page - 1) * size],
+                )
+            ]
+            return self._json({"rows": rows, "total": total, "page": page, "size": size, "runId": rid})
+
+        if path == "/api/runs":
+            rows = [
+                dict(r)
+                for r in self.conn.execute(
+                    "SELECT id, started_at, finished_at, phase, total, checked, alive, note FROM runs ORDER BY id DESC LIMIT 30"
+                )
+            ]
+            return self._json({"rows": rows})
+
+        if path == "/api/sources":
+            rows = [dict(r) for r in self.conn.execute("SELECT id, url, enabled, created_at FROM sources ORDER BY id")]
+            return self._json({"rows": rows})
+
+        return self._json({"error": "not found"}, 404)
+
+    def _api_post(self, path):
+        if path == "/api/login":
+            ip = self.client_address[0]
+            bucket = int(time.time() // 60)
+            row = self.conn.execute("SELECT fails FROM login_attempts WHERE bucket=?", (bucket,)).fetchone()
+            if row and row["fails"] >= 5:
+                return self._json({"error": "尝试过于频繁，请稍后再试"}, 429)
+            body = self._body()
+            user = get_setting(self.conn, "admin_user", "admin")
+            salt = get_setting(self.conn, "admin_salt", "")
+            pwhash = get_setting(self.conn, "admin_hash", "")
+            candidate = hash_password(str(body.get("password", "")), salt, self.secret)
+            if str(body.get("username", "")) != user or not hmac.compare_digest(candidate, pwhash):
+                self.conn.execute(
+                    "INSERT INTO login_attempts (bucket, fails) VALUES (?,1) ON CONFLICT(bucket) DO UPDATE SET fails=fails+1",
+                    (bucket,),
+                )
+                self.conn.commit()
+                return self._json({"error": "账号或密码错误"}, 401)
+            version = int(get_setting(self.conn, "session_version", "1"))
+            token = sign_session({"u": user, "v": version, "exp": int(time.time()) + SESSION_TTL}, self.secret)
+            return self._json(
+                {"ok": True, "username": user},
+                200,
+                {"Set-Cookie": "%s=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d" % (COOKIE, token, SESSION_TTL)},
+            )
+
+        if not self._session():
+            return self._json({"error": "未登录"}, 401)
+
+        if path == "/api/logout":
+            return self._json({"ok": True}, 200, {"Set-Cookie": "%s=; Path=/; Max-Age=0" % COOKIE})
+
+        if path == "/api/run-now":
+            ok = start_run_async(self.conn, "manual")
+            return self._json({"ok": ok, "message": "已开始检测" if ok else "已有任务在跑"})
+
+        if path == "/api/sources":
+            body = self._body()
+            url = str(body.get("url", "")).strip()
+            if not re.match(r"^https?://", url):
+                return self._json({"error": "需要 http(s) 链接"}, 400)
+            self.conn.execute(
+                "INSERT OR IGNORE INTO sources (url, enabled, created_at) VALUES (?,1,?)",
+                (url, int(time.time() * 1000)),
+            )
+            self.conn.commit()
+            return self._json({"ok": True})
+
+        if path == "/api/settings":
+            body = self._body()
+            if "timeoutMs" in body:
+                set_setting(self.conn, "timeout_ms", str(min(10000, max(1000, int(body["timeoutMs"])))))
+            if "scheduleHour" in body:
+                set_setting(self.conn, "schedule_hour", str(min(23, max(0, int(body["scheduleHour"])))))
+            return self._json({"ok": True})
+
+        if path == "/api/password":
+            body = self._body()
+            salt = get_setting(self.conn, "admin_salt", "")
+            pwhash = get_setting(self.conn, "admin_hash", "")
+            if not hmac.compare_digest(hash_password(str(body.get("old", "")), salt, self.secret), pwhash):
+                return self._json({"error": "原密码不正确"}, 400)
+            new = str(body.get("new", ""))
+            if len(new) < 8:
+                return self._json({"error": "新密码至少 8 位"}, 400)
+            new_salt = secrets.token_hex(16)
+            set_setting(self.conn, "admin_salt", new_salt)
+            set_setting(self.conn, "admin_hash", hash_password(new, new_salt, self.secret))
+            version = int(get_setting(self.conn, "session_version", "1")) + 1
+            set_setting(self.conn, "session_version", str(version))
+            user = get_setting(self.conn, "admin_user", "admin")
+            token = sign_session({"u": user, "v": version, "exp": int(time.time()) + SESSION_TTL}, self.secret)
+            return self._json(
+                {"ok": True},
+                200,
+                {"Set-Cookie": "%s=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d" % (COOKIE, token, SESSION_TTL)},
+            )
+
+        return self._json({"error": "not found"}, 404)
+
+    def do_DELETE(self):
+        url = urlparse(self.path)
+        if url.path != "/api/sources":
+            return self._send(404, "Not Found")
+        if not self._session():
+            return self._json({"error": "未登录"}, 401)
+        qs = parse_qs(url.query)
+        sid = int(qs.get("id", ["0"])[0] or 0)
+        if sid:
+            self.conn.execute("DELETE FROM sources WHERE id=?", (sid,))
+            self.conn.commit()
+        return self._json({"ok": True})
+
+
+# ---------------------------------------------------------------- 启动
+def ensure_admin(conn, secret, user=None, password=None):
+    if get_setting(conn, "admin_hash"):
+        return None
+    user = user or "admin"
+    password = password or secrets.token_urlsafe(9)
+    salt = secrets.token_hex(16)
+    set_setting(conn, "admin_user", user)
+    set_setting(conn, "admin_salt", salt)
+    set_setting(conn, "admin_hash", hash_password(password, salt, secret))
+    set_setting(conn, "session_version", "1")
+    return password
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PPR_PORT", "8787")))
+    ap.add_argument("--host", default=os.environ.get("PPR_HOST", "0.0.0.0"))
+    ap.add_argument("--data", default=os.environ.get("PPR_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.db")))
+    ap.add_argument("--secret-file", default=os.environ.get("PPR_SECRET_FILE", ""))
+    ap.add_argument("--password", default=os.environ.get("PPR_PASSWORD", ""))
+    ap.add_argument("--reset-password", action="store_true")
+    ap.add_argument("--init-only", action="store_true", help="只初始化数据库与管理员，不启动服务")
+    args = ap.parse_args()
+
+    os.makedirs(os.path.dirname(os.path.abspath(args.data)) or ".", exist_ok=True)
+    conn = db_connect(args.data)
+    init_db(conn)
+
+    secret_path = args.secret_file or os.path.join(os.path.dirname(os.path.abspath(args.data)), "secret.key")
+    if os.path.exists(secret_path):
+        secret = open(secret_path, "r", encoding="utf-8").read().strip()
+    else:
+        secret = secrets.token_hex(32)
+        with open(secret_path, "w", encoding="utf-8") as fh:
+            fh.write(secret)
+        os.chmod(secret_path, 0o600)
+
+    if args.reset_password:
+        salt = secrets.token_hex(16)
+        new_password = args.password or secrets.token_urlsafe(9)
+        set_setting(conn, "admin_salt", salt)
+        set_setting(conn, "admin_hash", hash_password(new_password, salt, secret))
+        set_setting(conn, "session_version", str(int(get_setting(conn, "session_version", "1")) + 1))
+        print("新密码：%s" % new_password)
+        return 0
+
+    created = ensure_admin(conn, secret, password=args.password or None)
+    if created:
+        print("初始账号：admin  密码：%s" % created)
+
+    if args.init_only:
+        if not conn.execute("SELECT COUNT(*) c FROM sources").fetchone()["c"]:
+            conn.execute(
+                "INSERT INTO sources (url, enabled, created_at) VALUES (?,1,?)",
+                (DEFAULT_SOURCE, int(time.time() * 1000)),
+            )
+            conn.commit()
+        print("数据库已就绪：%s" % args.data)
+        return 0
+
+    if not conn.execute("SELECT COUNT(*) c FROM sources").fetchone()["c"]:
+        conn.execute(
+            "INSERT INTO sources (url, enabled, created_at) VALUES (?,1,?)",
+            (DEFAULT_SOURCE, int(time.time() * 1000)),
+        )
+        conn.commit()
+
+    threading.Thread(target=scheduler, args=(conn,), daemon=True).start()
+
+    Handler.conn = conn
+    Handler.secret = secret
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print("Proxy Pool Radar v%s 已启动 http://%s:%d" % (VERSION, args.host, args.port), flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("bye")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

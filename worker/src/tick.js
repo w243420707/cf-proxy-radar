@@ -1,13 +1,14 @@
 // 状态机：每分钟 cron 推进一个 tick，D1 租约保证同一时刻只有一个 tick 在跑。
 import { q, one, exec, batch, getSetting, setSetting, upsertProxies } from './db.js';
-import { checkProxy, isPrivateHost } from './checker.js';
+import { checkProxy } from './checker.js';
 import { readCached, fetchBatch } from './geo.js';
 import { randomHex } from './auth.js';
 
 const LEASE_MS = 120000;
 const CHECK_MAX = 38;          // 免费版子请求上限 50：38 次连接 + 结果写入 + 归属地查询
 const CHECK_BUDGET_MS = 52000; // cron 每分钟触发，单 tick 预算 52s
-const INGEST_LINES = 450;
+const INGEST_LINES = 450;      // 纯文本源每 tick 处理行数
+const INGEST_ROWS = 400;       // CSV/JSON 源每 tick 入库条数
 const RUN_MAX_AGE_MS = 20 * 3600 * 1000;
 const MAX_SOURCE_BYTES = 1_500_000;
 const KEEP_RUNS = 14;
@@ -18,21 +19,43 @@ function todayUTC() {
   return new Date().toISOString().slice(0, 10);
 }
 
-function parseLine(raw) {
-  let line = raw.trim();
-  if (!line || line.startsWith('#') || line.startsWith('//')) return null;
-  const hash = line.indexOf(' #');
-  if (hash > 0) line = line.slice(0, hash).trim();
+function isPrivateHost(host) {
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.local')) return true;
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return false;
+  const [a, b] = host.split('.').map(Number);
+  if (a === 10 || a === 127 || a === 0) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
 
-  let proto = null;
+function clean(proto, host, port, username = '', password = '') {
+  const p = SCHEME_MAP[String(proto || '').toLowerCase()] || 'http';
+  const h = String(host || '').trim().toLowerCase();
+  const n = Number(port);
+  if (!h || !Number.isInteger(n) || n < 1 || n > 65535) return null;
+  if (n === 25) return null;
+  if (isPrivateHost(h)) return null;
+  return { proto: p, host: h, port: n, username: String(username || ''), password: String(password || '') };
+}
+
+// ip:port / user:pass@host:port / scheme://host:port
+function parseLine(raw) {
+  let line = String(raw || '').trim();
+  if (!line || line.startsWith('#') || line.startsWith('//')) return null;
+  line = line.split(/\s+/)[0];
+
+  let proto = '';
   let rest = line;
   const schemeAt = line.indexOf('://');
   if (schemeAt > 0) {
-    proto = SCHEME_MAP[line.slice(0, schemeAt).toLowerCase()] || null;
-    if (!proto) return null;
+    proto = line.slice(0, schemeAt).toLowerCase();
     rest = line.slice(schemeAt + 3);
   }
-  rest = rest.replace(/\/.*$/, '');
+  rest = rest.replace(/[/?#].*$/, '');
 
   let username = '';
   let password = '';
@@ -45,49 +68,121 @@ function parseLine(raw) {
     password = colon >= 0 ? cred.slice(colon + 1) : '';
   }
 
-  let host;
-  let port;
-  let extraUser = '';
-  let extraPass = '';
   const parts = rest.split(':');
-  if (parts.length === 2) {
-    host = parts[0];
-    port = Number(parts[1]);
-  } else if (parts.length >= 4) {
-    host = parts[0];
-    port = Number(parts[1]);
-    extraUser = parts[2];
-    extraPass = parts.slice(3).join(':');
-  } else {
-    return null;
-  }
-
-  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
-  if (port === 25) return null;
-  if (isPrivateHost(host)) return null;
-  if (!proto) proto = 'http';
-
-  return {
-    proto,
-    host: host.toLowerCase(),
-    port,
-    username: username || extraUser || '',
-    password: password || extraPass || '',
-  };
+  if (parts.length === 2) return clean(proto || 'http', parts[0], parts[1], username, password);
+  if (parts.length >= 4) return clean(proto || 'http', parts[0], parts[1], parts[2], parts.slice(3).join(':'));
+  return null;
 }
 
-function parseBody(body) {
+function parseCsvLine(line) {
+  const out = [];
+  let cur = '';
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      quoted = !quoted;
+      continue;
+    }
+    if (ch === ',' && !quoted) {
+      out.push(cur);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  out.push(cur);
+  return out.map((s) => s.trim());
+}
+
+function parseCsv(text) {
+  const lines = text.split(/\r?\n/).filter((l) => l.trim());
+  if (!lines.length) return [];
+  const head = parseCsvLine(lines[0]).map((h) => h.toLowerCase());
+  const idxIp = head.findIndex((h) => ['ip', 'host', 'address', 'ip_address'].includes(h));
+  const idxPort = head.findIndex((h) => h === 'port');
+  const idxType = head.findIndex((h) => ['type', 'protocol', 'protocols', 'scheme'].includes(h));
+  const idxUser = head.findIndex((h) => ['username', 'user', 'login'].includes(h));
+  const idxPass = head.findIndex((h) => ['password', 'pass', 'pwd'].includes(h));
+  const hasHeader = idxIp >= 0 && idxPort >= 0;
+
   const rows = [];
-  const seen = new Set();
-  for (const line of body.split('\n')) {
-    const item = parseLine(line);
-    if (!item) continue;
-    const key = item.proto + '|' + item.host + '|' + item.port + '|' + item.username;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    rows.push(item);
+  for (let i = hasHeader ? 1 : 0; i < lines.length; i++) {
+    const f = parseCsvLine(lines[i]);
+    let row = null;
+    if (hasHeader) {
+      row = clean(f[idxType] || 'http', f[idxIp], f[idxPort], idxUser >= 0 ? f[idxUser] : '', idxPass >= 0 ? f[idxPass] : '');
+    } else if (f.length >= 2) {
+      row = clean(f[2] || 'http', f[0], f[1]);
+    }
+    if (row) rows.push(row);
   }
   return rows;
+}
+
+function pickArray(doc) {
+  if (Array.isArray(doc)) return doc;
+  if (!doc || typeof doc !== 'object') return [];
+  for (const key of ['data', 'proxies', 'results', 'items', 'list']) {
+    if (Array.isArray(doc[key])) return doc[key];
+    if (doc[key] && typeof doc[key] === 'object') {
+      const nested = pickArray(doc[key]);
+      if (nested.length) return nested;
+    }
+  }
+  return [];
+}
+
+function parseJson(text) {
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  const rows = [];
+  for (const item of pickArray(doc)) {
+    if (!item || typeof item !== 'object') continue;
+    const host = item.ip || item.IP || item.host || item.address || item.ip_address || '';
+    const port = item.port || item.Port || '';
+    const proto = item.protocol || (Array.isArray(item.protocols) ? item.protocols[0] : '') || item.type || 'http';
+    const row = clean(proto, host, port, item.username || item.user || '', item.password || item.pass || '');
+    if (row) rows.push(row);
+  }
+  return rows;
+}
+
+// 自动识别 纯文本 / CSV / JSON
+function parseBody(text) {
+  const body = String(text || '').trim();
+  if (!body) return [];
+
+  let rows = [];
+  if (body.startsWith('{') || body.startsWith('[')) rows = parseJson(body);
+
+  if (!rows.length) {
+    const first = body.split(/\r?\n/).find((l) => l.trim()) || '';
+    const looksCsv = first.includes(',') && /(^|,)\s*(ip|host|port)\s*(,|$)/i.test(first);
+    rows = looksCsv ? parseCsv(body) : body.split(/\r?\n/).map(parseLine).filter(Boolean);
+  }
+  if (!rows.length) rows = body.split(/\r?\n/).map(parseLine).filter(Boolean);
+
+  const seen = new Set();
+  const out = [];
+  for (const r of rows) {
+    const key = r.proto + '|' + r.host + '|' + r.port + '|' + r.username;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(r);
+  }
+  return out;
+}
+
+function isStructured(body) {
+  const trimmed = String(body || '').trimStart();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return true;
+  const first = trimmed.split(/\r?\n/)[0] || '';
+  return first.includes(',') && /(^|,)\s*(ip|host|port)\s*(,|$)/i.test(first);
 }
 
 async function fetchSource(url) {
@@ -112,25 +207,19 @@ export async function startRun(env, reason = 'schedule') {
   const runId = info.last_row_id;
   if (!runId) throw new Error('无法创建 run');
 
-  let lineCount = 0;
   for (const src of sources) {
+    let body = '';
     try {
-      const body = await fetchSource(src.url);
-      lineCount += body.split('\n').length;
-      await exec(env, 'INSERT OR REPLACE INTO run_raw (run_id, source_id, body, line_count, line_offset) VALUES (?,?,?,?,0)', [
-        runId,
-        src.id,
-        body,
-        body.split('\n').length,
-      ]);
+      body = await fetchSource(src.url);
     } catch (e) {
-      await exec(env, 'INSERT OR REPLACE INTO run_raw (run_id, source_id, body, line_count, line_offset) VALUES (?,?,?,?,0)', [
-        runId,
-        src.id,
-        '',
-        0,
-      ]);
+      console.error('source failed', src.url, e && e.message);
     }
+    const lineCount = body ? body.split('\n').length : 0;
+    await exec(
+      env,
+      'INSERT OR REPLACE INTO run_raw (run_id, source_id, body, line_count, line_offset) VALUES (?,?,?,?,0)',
+      [runId, src.id, body, lineCount]
+    );
   }
   await setSetting(env, 'last_run_day', todayUTC());
   await setSetting(env, 'force_due', '0');
@@ -148,11 +237,22 @@ async function ingestTick(env, run) {
     await exec(env, "UPDATE runs SET phase = 'check', cursor = 0, total = ?, err_count = 0 WHERE id = ?", [row?.c || 0, run.id]);
     return true;
   }
-  const lines = raw.body.split('\n');
-  const slice = lines.slice(raw.line_offset, raw.line_offset + INGEST_LINES);
-  const rows = parseBody(slice.join('\n'));
+
+  const body = raw.body || '';
+  let rows;
+  let next;
+  if (isStructured(body)) {
+    // CSV/JSON 必须整段解析；按行号推进会导致 JSON 被切断
+    rows = parseBody(body).slice(0, INGEST_ROWS);
+    next = raw.line_count;
+  } else {
+    const lines = body.split('\n');
+    const slice = lines.slice(raw.line_offset, raw.line_offset + INGEST_LINES);
+    rows = parseBody(slice.join('\n'));
+    next = raw.line_offset + slice.length;
+  }
+
   if (rows.length) await upsertProxies(env, rows);
-  const next = raw.line_offset + slice.length;
   await exec(env, 'UPDATE run_raw SET line_offset = ? WHERE run_id = ? AND source_id = ?', [next, run.id, raw.source_id]);
   return false;
 }
@@ -224,7 +324,9 @@ async function checkTick(env, run) {
     } catch (e) {
       console.error('inline geo failed', e);
     }
-  }  await exec(
+  }
+
+  await exec(
     env,
     'UPDATE runs SET cursor = ?, checked = checked + ?, alive = alive + ? WHERE id = ?',
     [cursor, results.length, alive, run.id]

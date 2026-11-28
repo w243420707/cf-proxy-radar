@@ -214,6 +214,12 @@ APP_BODY = r"""
         <select id="region" class="hide" style="min-width:132px"><option value="">全部省份</option></select>
         <button id="exportBtn">导出全部</button>
       </div>
+      <div class="toolbar" style="margin-top:8px;flex-wrap:wrap">
+        <button id="copyV2raySub">复制V2rayn订阅链接</button>
+        <button id="copySingboxSub">复制singbox订阅链接</button>
+        <button id="copyClashSub">复制clash订阅链接</button>
+        <span class="muted" style="font-size:12px">订阅公开可导入，节点名按地区生成</span>
+      </div>
       <div class="tbl-wrap">
         <table>
           <thead><tr><th>协议</th><th>地址</th><th>区域</th><th>延迟</th><th>出口 IP</th><th></th></tr></thead>
@@ -266,6 +272,16 @@ function api(p,o){
   });
 }
 function toast(t){var x=el('toast');x.textContent=t;x.classList.add('on');setTimeout(function(){x.classList.remove('on');},1600);}
+function copyText(t,msg){
+  function fallback(){
+    var ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';
+    document.body.appendChild(ta);ta.select();
+    try{document.execCommand('copy');toast(msg||'已复制');}catch(e){toast('复制失败，请手动复制链接');}
+    document.body.removeChild(ta);
+  }
+  if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(function(){toast(msg||'已复制');},fallback);}
+  else fallback();
+}
 function fmt(ts){if(!ts)return '—';var d=new Date(ts);return d.toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});}
 function flag(cc){if(!cc||cc==='UNKNOWN'||cc.length!==2)return '🌐';if(cc==='TW')return '🇨🇳';return String.fromCodePoint(0x1F1E6+cc.charCodeAt(0)-65,0x1F1E6+cc.charCodeAt(1)-65);}
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
@@ -489,11 +505,7 @@ function loadProxies(){
     el('pageInfo').textContent='第 '+S.page+' / '+pages+' 页';
     el('prev').disabled=S.page<=1;el('next').disabled=S.page>=pages;
     Array.prototype.forEach.call(tb.querySelectorAll('[data-copy]'),function(b){
-      b.onclick=function(){
-        var t=b.getAttribute('data-copy');
-        if(navigator.clipboard){navigator.clipboard.writeText(t).then(function(){toast('已复制');});}
-        else toast(t);
-      };
+      b.onclick=function(){copyText(b.getAttribute('data-copy'),'已复制');};
     });
   });
 }
@@ -551,6 +563,9 @@ el('proto').onchange=function(){S.page=1;loadProxies();};
 el('country').onchange=function(){S.country=el('country').value;S.region='';S.page=1;loadRegions().then(loadProxies);};
 el('region').onchange=function(){S.region=el('region').value;S.page=1;loadProxies();};
 el('exportBtn').onclick=function(){window.open('/all.txt','_blank');};
+el('copyV2raySub').onclick=function(){copyText(location.origin+'/sub/v2ray','已复制V2rayn订阅链接');};
+el('copySingboxSub').onclick=function(){copyText(location.origin+'/sub/singbox','已复制singbox订阅链接');};
+el('copyClashSub').onclick=function(){copyText(location.origin+'/sub/clash','已复制clash订阅链接');};
 el('srcAdd').onclick=function(){
   var u=el('srcUrl').value.trim();if(!u)return;
   api('/api/sources',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u})})

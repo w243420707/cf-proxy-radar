@@ -26,14 +26,17 @@ import struct
 import sys
 import threading
 import time
-from nodes import parse_share_link, parse_subscription, node_fingerprint, export_v2ray, export_clash, export_singbox, node_display_name
+from nodes import (
+    detect_subscription, parse_share_link, parse_subscription, node_fingerprint,
+    export_v2ray, export_clash, export_singbox, node_display_name,
+)
 from cores import core_status, probe_nodes, validate_singbox
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -637,6 +640,59 @@ def current_run_id(conn, prefer_active=True):
     return 0
 
 
+def subscription_run_id(conn):
+    """订阅优先用最近一轮「确实有存活节点」的结果，避免空订阅覆盖上一轮。"""
+    row = conn.execute(
+        "SELECT run_id FROM node_results WHERE alive=1 GROUP BY run_id ORDER BY run_id DESC LIMIT 1"
+    ).fetchone()
+    if row and row["run_id"]:
+        return row["run_id"]
+    return current_run_id(conn, prefer_active=False)
+
+
+def subscription_nodes(conn):
+    """把本轮存活的全类型节点转换成导出所需的内部结构。"""
+    rid = subscription_run_id(conn)
+    if not rid:
+        return []
+    rows = conn.execute(
+        "SELECT n.proto, n.server, n.port, n.secret, n.params, "
+        "g.country, g.country_code, g.region, g.city "
+        "FROM node_results r JOIN nodes n ON n.id=r.node_id "
+        "LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
+        "WHERE r.run_id=? AND r.alive=1 "
+        "ORDER BY r.latency_ms ASC",
+        (rid,),
+    ).fetchall()
+    nodes = []
+    counters = {}
+    for row in rows:
+        try:
+            params = json.loads(row["params"] or "{}")
+        except Exception:
+            params = {}
+        cc = row["country_code"] or row["country"] or params.get("cc") or ""
+        region = row["region"] or params.get("region") or ""
+        city = row["city"] or params.get("city") or ""
+        proto = row["proto"] or ""
+        key = (cc, region, city, proto)
+        counters[key] = counters.get(key, 0) + 1
+        params["cc"] = cc
+        params["region"] = region
+        params["city"] = city
+        name = node_display_name({"proto": proto, "params": params}, counters[key])
+        params["ps"] = name
+        nodes.append({
+            "proto": proto,
+            "server": row["server"],
+            "port": int(row["port"] or 0),
+            "secret": row["secret"] or "",
+            "params": params,
+            "name_hint": name,
+        })
+    return nodes
+
+
 def run_pipeline(conn, reason="manual"):
     started = int(time.time() * 1000)
     cur = conn.execute(
@@ -648,29 +704,37 @@ def run_pipeline(conn, reason="manual"):
     timeout = float(get_setting(conn, "timeout_ms", str(DEF_TIMEOUT_MS))) / 1000.0
 
     try:
-        # --- ingest（源并发拉取 + 入库前先去重）
-        sources = [r["url"] for r in conn.execute("SELECT url FROM sources WHERE enabled = 1 AND COALESCE(kind,'list')='list'")]
+        # --- ingest：所有源拉一次，再按内容自动判定是普通列表还是订阅
+        sources = [dict(r) for r in conn.execute(
+            "SELECT id, url FROM sources WHERE enabled = 1 ORDER BY id")]
 
-        def fetch(url):
+        def fetch(source):
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "proxypool/2.0"})
+                req = urllib.request.Request(source["url"], headers={"User-Agent": "proxypool/2.0"})
                 with urllib.request.urlopen(req, timeout=30) as resp:
-                    return resp.read().decode("utf-8", "replace")
+                    return source, resp.read().decode("utf-8", "replace")
             except Exception:
-                return ""
+                return source, ""
 
-        texts = []
+        fetched = []
         if sources:
             with ThreadPoolExecutor(max_workers=min(8, len(sources))) as ex:
-                texts = list(ex.map(fetch, sources))
+                fetched = list(ex.map(fetch, sources))
 
         now = int(time.time() * 1000)
         unique = {}
-        for text in texts:
+        sub_texts = []
+        for source, text in fetched:
+            is_sub = detect_subscription(text)
+            conn.execute("UPDATE sources SET kind=? WHERE id=?", ("sub" if is_sub else "list", source["id"]))
+            if is_sub:
+                sub_texts.append((source["id"], text))
+                continue
             for line in text.splitlines():
                 item = parse_line(line)
                 if item:
                     unique[(item["proto"], item["host"], item["port"], item["username"])] = item
+        conn.commit()
         if unique:
             conn.executemany(
                 "INSERT INTO proxies (proto, host, port, username, password, first_seen, last_seen) "
@@ -684,32 +748,49 @@ def run_pipeline(conn, reason="manual"):
             conn.commit()
 
         # --- 订阅源：全类型节点解析入库
-        sub_sources = [r["url"] for r in conn.execute(
-            "SELECT url FROM sources WHERE enabled = 1 AND kind = 'sub'")]
-        node_count = 0
-        if sub_sources:
-            with ThreadPoolExecutor(max_workers=min(4, len(sub_sources))) as ex:
-                sub_texts = list(ex.map(fetch, sub_sources))
-            seen = {}
-            for text in sub_texts:
-                try:
-                    parsed, _skipped = parse_subscription(text)
-                except Exception as exc:
-                    sys.stderr.write("[sub] 解析失败：%s\n" % exc)
+        seen = {}
+        for source_id, text in sub_texts:
+            try:
+                parsed, _skipped = parse_subscription(text)
+            except Exception as exc:
+                sys.stderr.write("[sub] 解析失败：%s\n" % exc)
+                continue
+            for item in parsed:
+                if not isinstance(item, dict) or not item.get("server") or not item.get("port"):
                     continue
-                for item in parsed:
-                    seen.setdefault(node_fingerprint(item), item)
-            if seen:
-                conn.executemany(
-                    "INSERT INTO nodes (fp, proto, server, port, secret, params, name_hint, source_id, first_seen, last_seen)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(fp) DO UPDATE SET last_seen=excluded.last_seen, first_seen=min(first_seen,excluded.first_seen)",
-                    [(fp, n["proto"], n["server"], n["port"], n.get("secret", ""),
-                      json.dumps(n.get("params", {}), ensure_ascii=False), n.get("name_hint", ""), 0, now, now)
-                     for fp, n in seen.items()],
-                )
-                conn.commit()
-                node_count = len(seen)
+                try:
+                    fp = node_fingerprint(item)
+                except Exception:
+                    continue
+                if fp not in seen:
+                    seen[fp] = (source_id, item)
+        if seen:
+            conn.executemany(
+                "INSERT INTO nodes (fp, proto, server, port, secret, params, name_hint, source_id, first_seen, last_seen)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(fp) DO UPDATE SET last_seen=excluded.last_seen, "
+                "first_seen=min(first_seen,excluded.first_seen), source_id=excluded.source_id",
+                [(fp, n["proto"], n["server"], int(n["port"]), n.get("secret", ""),
+                  json.dumps(n.get("params", {}), ensure_ascii=False), n.get("name_hint", ""),
+                  sid, now, now)
+                 for fp, (sid, n) in seen.items()],
+            )
+            conn.commit()
+
+        node_items = []
+        if seen:
+            for row in conn.execute(
+                "SELECT id, fp, proto, server, port, secret, params, name_hint FROM nodes"
+            ).fetchall():
+                if row["fp"] not in seen:
+                    continue
+                try:
+                    params = json.loads(row["params"] or "{}")
+                except Exception:
+                    params = {}
+                node = dict(row)
+                node["params"] = params
+                node_items.append(node)
 
         all_rows = conn.execute(
             "SELECT id, proto, host, port, username, password, fail_streak FROM proxies WHERE last_seen >= ? ORDER BY id",
@@ -718,7 +799,7 @@ def run_pipeline(conn, reason="manual"):
         rows = [r for r in all_rows if should_check(r, run_id)]
         conn.execute(
             "UPDATE runs SET phase='check', total=?, updated_at=? WHERE id=?",
-            (len(rows), int(time.time() * 1000), run_id),
+            (len(rows) + len(node_items), int(time.time() * 1000), run_id),
         )
         conn.commit()
 
@@ -771,17 +852,53 @@ def run_pipeline(conn, reason="manual"):
                         geo_lookup(batch_ips, conn)
                     except Exception as exc:
                         sys.stderr.write("[geo] 增量解析 %d 个 IP 失败：%s\n" % (len(batch_ips), exc))
+        # --- 全类型节点：mihomo 批量测活，结果写进 node_results
+        if node_items:
+            try:
+                node_workers = max(20, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))
+                probe_results = probe_nodes(node_items, timeout=timeout, workers=node_workers)
+            except Exception as exc:
+                sys.stderr.write("[node] 测活异常：%s\n" % exc)
+                probe_results = [
+                    {"alive": False, "latency_ms": 0, "exit_ip": None,
+                     "error": ("测活异常：%s" % exc)[:200]}
+                    for _ in node_items
+                ]
+            node_now = int(time.time() * 1000)
+            out = []
+            for i, node in enumerate(node_items):
+                res = probe_results[i] if i < len(probe_results) else {}
+                is_alive = 1 if res.get("alive") else 0
+                alive += is_alive
+                out.append((
+                    run_id, node["id"], is_alive, int(res.get("latency_ms") or 0),
+                    res.get("exit_ip"), str(res.get("error") or "")[:200], node_now,
+                ))
+            conn.executemany(
+                "INSERT OR REPLACE INTO node_results "
+                "(run_id, node_id, alive, latency_ms, exit_ip, error, checked_at) "
+                "VALUES (?,?,?,?,?,?,?)", out,
+            )
+            checked += len(node_items)
+            conn.execute(
+                "UPDATE runs SET checked=?, alive=?, phase='node-geo', updated_at=? WHERE id=?",
+                (checked, alive, node_now, run_id),
+            )
+            conn.commit()
+
         conn.execute(
             "UPDATE runs SET checked=?, alive=?, phase='geo', updated_at=? WHERE id=?",
             (checked, alive, int(time.time() * 1000), run_id),
         )
         conn.commit()
 
-        # --- geo
+        # --- geo：普通代理和全类型节点都用同一份归属地缓存
         ips = [
             r["exit_ip"]
             for r in conn.execute(
-                "SELECT DISTINCT exit_ip FROM run_results WHERE run_id=? AND alive=1 AND exit_ip IS NOT NULL", (run_id,)
+                "SELECT exit_ip FROM run_results WHERE run_id=? AND alive=1 AND exit_ip IS NOT NULL "
+                "UNION SELECT exit_ip FROM node_results WHERE run_id=? AND alive=1 AND exit_ip IS NOT NULL",
+                (run_id, run_id),
             )
         ]
         geo_lookup(ips, conn)
@@ -838,6 +955,7 @@ def cleanup_all(conn, allow_vacuum=True):
                 break
             marks = ",".join("?" * len(ids))
             conn.execute("DELETE FROM run_results WHERE run_id IN (%s)" % marks, ids)
+            conn.execute("DELETE FROM node_results WHERE run_id IN (%s)" % marks, ids)
             conn.execute("DELETE FROM run_summary WHERE run_id IN (%s)" % marks, ids)
             conn.execute("DELETE FROM runs WHERE id IN (%s)" % marks, ids)
             conn.commit()
@@ -1025,6 +1143,19 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, data, code=200, extra=None):
         self._send(code, json.dumps(data, ensure_ascii=False), "application/json; charset=utf-8", extra)
 
+    def _subscription(self, path):
+        nodes = subscription_nodes(self.conn)
+        extra = {"X-Node-Count": str(len(nodes))}
+        if path in ("/sub/v2ray", "/sub/v2rayn"):
+            body = export_v2ray(nodes)
+            return self._send(
+                200, base64.b64encode(body.encode("utf-8")).decode("ascii"),
+                "text/plain; charset=utf-8", extra,
+            )
+        if path == "/sub/clash":
+            return self._send(200, export_clash(nodes), "text/yaml; charset=utf-8", extra)
+        return self._send(200, export_singbox(nodes), "application/json; charset=utf-8", extra)
+
     def _cookie(self):
         raw = self.headers.get("Cookie", "")
         for part in raw.split(";"):
@@ -1081,6 +1212,9 @@ class Handler(BaseHTTPRequestHandler):
                     auth = "%s:%s@" % (row["username"], row["password"]) if row["username"] else ""
                     lines.append("%s://%s%s:%d" % (row["proto"], auth, row["host"], row["port"]))
             return self._send(200, "\n".join(lines), "text/plain; charset=utf-8")
+
+        if path in ("/sub/v2ray", "/sub/v2rayn", "/sub/clash", "/sub/singbox"):
+            return self._subscription(path)
 
         if path.startswith("/api/"):
             return self._api_get(path, qs)

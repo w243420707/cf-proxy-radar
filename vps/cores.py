@@ -21,6 +21,15 @@ PORT_BASE = 39000
 PORT_SPAN = 100
 MAX_BATCH = 100
 
+# 内核版本与镜像：优先从本项目 Releases 下载，上游仓库只作兜底。
+# 换版本时同时更新这里的版本号，并把新二进制传到 cores-v1 Release。
+CORE_VERSIONS = {"mihomo": "v1.19.34", "singbox": "v1.14.6"}
+MIRROR_RELEASE = "https://github.com/w243420707/cf-proxy-radar/releases/download/cores-v1"
+ARCH_MAP = {
+    "x86_64": "amd64", "amd64": "amd64",
+    "aarch64": "arm64", "arm64": "arm64",
+}
+
 TYPE_MAP = {
     "vmess": "vmess", "vless": "vless", "trojan": "trojan", "ss": "ss",
     "ssr": "ssr", "hysteria2": "hysteria2", "tuic": "tuic", "anytls": "anytls",
@@ -75,111 +84,116 @@ def ensure_cores(force=False):
         return core_status(), False
 
     st = core_status()
-    if not force and st.get("mihomo", {}).get("ok") and st.get("singbox", {}).get("ok"):
-        return st, False
+    inst = []
+    for key in ("mihomo", "singbox"):
+        want = CORE_VERSIONS[key].lstrip("v")
+        if not force and st.get(key, {}).get("ok") and st.get(key, {}).get("ver") == want:
+            continue
+        path = os.path.join(BIN_DIR, "mihomo" if key == "mihomo" else "sing-box")
+        try:
+            install_core(key, path)
+            print("[内核] %s %s 已就绪" % (key, CORE_VERSIONS[key]), flush=True)
+            inst.append(key)
+        except Exception as exc:
+            print("[内核] %s 下载失败：%s" % (key, exc), flush=True)
 
+    return core_status(), bool(inst)
+
+
+def _core_arch():
+    import platform
+    return ARCH_MAP.get(platform.machine().lower())
+
+
+def _download(url, timeout=180):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "proxypool-radar"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _write_exec(path, data):
+    tmp = path + ".new"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, path)
+
+
+def install_core(key, path, force=False):
+    """下载安装单个内核：优先本项目 Releases，失败回退上游官方 Release。
+
+    key 为 mihomo / singbox；path 是落盘路径。不依赖调用方，install.sh
+    也能通过 `python3 -c` 直接复用这份逻辑。
+    """
     import gzip
     import io
-    import platform
     import tarfile
-    import urllib.request
 
-    machine = platform.machine().lower()
-    if machine in ("x86_64", "amd64"):
-        m_arch = s_arch = "amd64"
-    elif machine in ("aarch64", "arm64"):
-        m_arch = s_arch = "arm64"
-    elif machine in ("armv7l", "armv6l"):
-        m_arch = s_arch = "armv7"
-    else:
-        print("[内核] 未识别架构 %s，跳过自动下载；分享链接节点将无法测活" % machine, flush=True)
-        return st, False
+    arch = _core_arch()
+    if not arch:
+        import platform
+        raise RuntimeError("未识别架构 %s" % platform.machine())
+    ver = CORE_VERSIONS[key]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
 
-    def api(repo):
-        req = urllib.request.Request(
-            "https://api.github.com/repos/%s/releases/latest" % repo,
-            headers={"User-Agent": "proxypool-radar", "Accept": "application/vnd.github+json"},
-        )
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            return json.load(resp)
+    mirror_name = "ppr-%s-%s.%s" % (
+        "mihomo" if key == "mihomo" else "singbox", arch,
+        "gz" if key == "mihomo" else "tar.gz",
+    )
+    mirror_url = "%s/%s" % (MIRROR_RELEASE, mirror_name)
+    upstream_repo = "MetaCubeX/mihomo" if key == "mihomo" else "SagerNet/sing-box"
+    errors = []
 
-    def fetch(asset):
-        req = urllib.request.Request(
-            asset["browser_download_url"],
-            headers={"User-Agent": "proxypool-radar"},
-        )
-        with urllib.request.urlopen(req, timeout=180) as resp:
-            return resp.read()
+    def extract(raw):
+        if key == "mihomo":
+            return gzip.decompress(raw)
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+            member = next((m for m in tf.getmembers()
+                           if m.isfile() and os.path.basename(m.name) == "sing-box"), None)
+            if not member:
+                raise RuntimeError("压缩包里找不到 sing-box 可执行文件")
+            return tf.extractfile(member).read()
 
-    def write_exec(path, data):
-        tmp = path + ".new"
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        os.chmod(tmp, 0o755)
-        os.replace(tmp, path)
+    # 1) 本项目镜像（固定版本、已校验，首选）
+    try:
+        print("[内核] 从项目镜像下载 %s %s（%s）…" % (key, ver, arch), flush=True)
+        _write_exec(path, extract(_download(mirror_url)))
+        return
+    except Exception as exc:
+        errors.append("镜像：%s" % exc)
 
-    changed = False
-
-    if force or not st.get("mihomo", {}).get("ok"):
-        try:
-            rel = api("MetaCubeX/mihomo")
-            tag = rel.get("tag_name", "")
-            assets = [a for a in rel.get("assets", []) if a.get("name")]
-            names = [a["name"] for a in assets]
-            preferred = [
-                "mihomo-linux-%s-%s.gz" % (m_arch, tag),
-                "mihomo-linux-%s-v1-%s.gz" % (m_arch, tag),
-                "mihomo-linux-%s-compatible-%s.gz" % (m_arch, tag),
+    # 2) 上游官方 Release（镜像不可用时兜底，锁定同一版本，避免漂移）
+    try:
+        api = "https://api.github.com/repos/%s/releases/tags/%s" % (upstream_repo, ver)
+        rel = json.loads(_download(api, timeout=25))
+        plain = ver[1:] if ver.startswith("v") else ver
+        if key == "mihomo":
+            wanted = [
+                "mihomo-linux-%s-%s.gz" % (arch, ver),
+                "mihomo-linux-%s-v1-%s.gz" % (arch, ver),
+                "mihomo-linux-%s-compatible-%s.gz" % (arch, ver),
             ]
-            name = next((p for p in preferred if p in names), None)
-            if not name:
-                name = next((n for n in names if n.startswith("mihomo-linux-%s-" % m_arch)
-                             and n.endswith(".gz") and tag in n), None)
-            if not name:
-                print("[内核] mihomo：没有适配 %s 的发行包" % m_arch, flush=True)
-            else:
-                print("[内核] 正在下载 mihomo %s（约 20MB）…" % tag, flush=True)
-                asset = next(a for a in assets if a["name"] == name)
-                write_exec(os.path.join(BIN_DIR, "mihomo"), gzip.decompress(fetch(asset)))
-                print("[内核] mihomo %s 已就绪" % tag, flush=True)
-                changed = True
-        except Exception as exc:
-            print("[内核] mihomo 下载失败：%s" % exc, flush=True)
-
-    if force or not st.get("singbox", {}).get("ok"):
-        try:
-            rel = api("SagerNet/sing-box")
-            tag = rel.get("tag_name", "")
-            version = tag[1:] if tag.startswith("v") else tag
-            assets = [a for a in rel.get("assets", []) if a.get("name")]
-            names = [a["name"] for a in assets]
-            preferred = [
-                "sing-box-%s-linux-%s.tar.gz" % (version, s_arch),
-                "sing-box-%s-linux-%s-glibc.tar.gz" % (version, s_arch),
-                "sing-box-%s-linux-%s-musl.tar.gz" % (version, s_arch),
+        else:
+            wanted = [
+                "sing-box-%s-linux-%s.tar.gz" % (plain, arch),
+                "sing-box-%s-linux-%s-glibc.tar.gz" % (plain, arch),
+                "sing-box-%s-linux-%s-musl.tar.gz" % (plain, arch),
             ]
-            name = next((p for p in preferred if p in names), None)
-            if not name:
-                name = next((n for n in names if n.startswith("sing-box-%s-linux-%s" % (version, s_arch))
-                             and n.endswith(".tar.gz")), None)
-            if not name:
-                print("[内核] sing-box：没有适配 %s 的发行包" % s_arch, flush=True)
-            else:
-                print("[内核] 正在下载 sing-box %s（约 30MB）…" % version, flush=True)
-                asset = next(a for a in assets if a["name"] == name)
-                with tarfile.open(fileobj=io.BytesIO(fetch(asset)), mode="r:gz") as tf:
-                    member = next((m for m in tf.getmembers()
-                                   if m.isfile() and os.path.basename(m.name) == "sing-box"), None)
-                    if not member:
-                        raise RuntimeError("压缩包里找不到 sing-box 可执行文件")
-                    data = tf.extractfile(member).read()
-                write_exec(os.path.join(BIN_DIR, "sing-box"), data)
-                print("[内核] sing-box %s 已就绪" % version, flush=True)
-                changed = True
-        except Exception as exc:
-            print("[内核] sing-box 下载失败：%s" % exc, flush=True)
+        names = [a.get("name", "") for a in rel.get("assets", [])]
+        name = next((w for w in wanted if w in names), None)
+        if not name:
+            prefix = ("mihomo-linux-%s-" % arch) if key == "mihomo" else ("sing-box-%s-linux-%s" % (plain, arch))
+            name = next((n for n in names if n.startswith(prefix) and n.endswith(".gz" if key == "mihomo" else ".tar.gz")), None)
+        if not name:
+            raise RuntimeError("上游没有适配 %s 的发行包" % arch)
+        asset = next(a for a in rel["assets"] if a.get("name") == name)
+        _write_exec(path, extract(_download(asset["browser_download_url"])))
+        return
+    except Exception as exc:
+        errors.append("上游：%s" % exc)
 
-    return core_status(), changed
+    raise RuntimeError("；".join(errors))
 
 
 def _yaml_quote(v):

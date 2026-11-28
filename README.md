@@ -182,6 +182,7 @@ python3 /opt/proxypool/proxypool.py --data /opt/proxypool/data.db --reset-passwo
 
 ## 更新日志
 
+- **v2.1.5**（2026-11-29）：内核不再依赖上游仓库。mihomo v1.19.34 与 sing-box v1.14.6 的 amd64 / arm64 二进制已镜像到本项目 Releases（`cores-v1` tag，文件名带 `ppr-` 前缀），四个资产均验证为有效 ELF、下载返回 200。下载顺序改为「项目镜像 → 上游同版本 tag」，mirror 不可用时才回退上游，且锁定版本不再跟着上游 latest 漂移；装了旧版本会自动升级。下载逻辑收敛到 `cores.install_core()`，`install.sh` 与服务启动共用同一份，避免两处版本/地址不一致。换版本时更新 `cores.CORE_VERSIONS` 并把新二进制传到 `cores-v1` Release 即可。
 - **v2.1.4**（2026-11-29）：修「更新显示成功、内核却始终没装」。成因很隐蔽：`bash install.sh update` 先在脚本里 `git pull`，而 pull 会把正在运行的 `install.sh` 本身替换掉；Bash 已经把旧脚本读进内存，所以本次更新跑的是旧版 `do_update`——新 `proxypool.py` 复制过去了（版本号显示 2.1.3），但旧版流程里没有内核安装，分享链接节点继续全部测活失败。两个修复：① `install.sh` 在 pull 完成后重新 `exec` 新脚本（`PPR_REEXEC` 标记防死循环），保证后续更新执行的就是最新逻辑；② 更关键的，把内核自举下沉到 Python 侧——`cores.ensure_cores()` 在服务启动时检测 mihomo / sing-box，缺失就从 GitHub 按架构下载到 `/opt/proxypool/bin`，装好后清零调度基准、约 30 秒内自动跑一轮。这样哪怕旧版脚本漏装，新代码一部署、服务一重启就会自己补齐。下载失败只告警，不影响普通代理测活。
 - **v2.1.3**（2026-11-29）：补上测活内核安装。`install.sh` 以前从未下载 mihomo / sing-box，`cores.py` 找不到二进制就把分享链接节点全部判为「mihomo 未安装」，所以 openproxylist 这类源能拉到、能解析 150 行，却永远进不了订阅。现在安装/更新时按 VPS 架构从 GitHub 自动下载最新 mihomo 与 sing-box，放到 `${APP_DIR}/bin`，版本一致则跳过；systemd 显式传 `PPR_HOME`。内核新装或升级后，更新脚本会把调度基准清零，约 30 秒内自动跑一轮，不需要额外操作。
 - **v2.1.2**（2026-11-29）：修 `/sub/v2ray` 等三个订阅在有 873 个存活代理时仍然空白。原因是订阅接口只读订阅源节点的 `node_results`，没读普通代理的 `run_results`；现在两者按同一轮次合并、去重、按地区生成节点名。v2rayN 订阅新增 `http/https/socks5` 链接输出，Clash / sing-box 也把 `https` 规范成 `http + tls`。

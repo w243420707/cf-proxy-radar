@@ -36,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.1.7"
+VERSION = "2.1.8"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -303,7 +303,11 @@ def _extract_ip(body):
 
 
 def _socks5_handshake(sock, proxy, target, deadline):
-    methods = b"\x05\x02\x00\x02" if proxy["username"] else b"\x05\x01\x00"
+    # 全类型节点走 mihomo 本地监听，不需要认证，传进来的字典可能没有
+    # username/password 键；用 .get() 容错，别让缺键把整批节点判死。
+    username = proxy.get("username") or ""
+    password = proxy.get("password") or ""
+    methods = b"\x05\x02\x00\x02" if username else b"\x05\x01\x00"
     sock.sendall(methods)
     head = sock.recv(2)
     if len(head) < 2 or head[0] != 5:
@@ -311,8 +315,8 @@ def _socks5_handshake(sock, proxy, target, deadline):
     if head[1] == 0xFF:
         raise RuntimeError("socks5 auth rejected")
     if head[1] == 0x02:
-        u = proxy["username"].encode()
-        p = proxy["password"].encode()
+        u = username.encode()
+        p = password.encode()
         sock.sendall(bytes([1, len(u)]) + u + bytes([len(p)]) + p)
         ar = sock.recv(2)
         if len(ar) < 2 or ar[1] != 0:

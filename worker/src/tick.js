@@ -5,8 +5,8 @@ import { readCached, fetchBatch } from './geo.js';
 import { randomHex } from './auth.js';
 
 const LEASE_MS = 120000;
-const CHECK_MAX = 30;
-const CHECK_BUDGET_MS = 50000;
+const CHECK_MAX = 38;          // 免费版子请求上限 50：38 次连接 + 结果写入 + 归属地查询
+const CHECK_BUDGET_MS = 52000; // cron 每分钟触发，单 tick 预算 52s
 const INGEST_LINES = 450;
 const RUN_MAX_AGE_MS = 20 * 3600 * 1000;
 const MAX_SOURCE_BYTES = 1_500_000;
@@ -159,6 +159,20 @@ async function ingestTick(env, run) {
 
 async function checkTick(env, run) {
   const timeoutMs = Number(await getSetting(env, 'timeout_ms', '3000')) || 3000;
+
+  // 先补归属地：此时还没有打开任何 socket，不会撞 6 连接上限
+  try {
+    const pending = await q(
+      env,
+      'SELECT DISTINCT exit_ip FROM run_results WHERE run_id = ? AND alive = 1 AND exit_ip IS NOT NULL ' +
+        'AND exit_ip NOT IN (SELECT ip FROM ip_geo) LIMIT 40',
+      [run.id]
+    );
+    if (pending.length) await fetchBatch(env, pending.map((r) => r.exit_ip));
+  } catch (e) {
+    console.error('inline geo failed', e);
+  }
+
   const page = await q(
     env,
     'SELECT id, proto, host, port, username, password FROM proxies WHERE id > ? AND last_seen >= ? ORDER BY id LIMIT ?',
@@ -210,8 +224,7 @@ async function checkTick(env, run) {
     } catch (e) {
       console.error('inline geo failed', e);
     }
-  }
-  await exec(
+  }  await exec(
     env,
     'UPDATE runs SET cursor = ?, checked = checked + ?, alive = alive + ? WHERE id = ?',
     [cursor, results.length, alive, run.id]

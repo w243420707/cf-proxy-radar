@@ -194,7 +194,14 @@ async function handshake(proxy, target, deadline, secure) {
 
 async function attempt(proxy, target, timeoutMs, secure) {
   const deadline = Date.now() + timeoutMs;
-  const sock = await handshake(proxy, target, deadline, secure);
+  let sock;
+  try {
+    sock = await handshake(proxy, target, deadline, secure);
+  } catch (e) {
+    const err = e instanceof Error ? e : new Error(String(e));
+    err.stage = 'handshake';
+    throw err;
+  }
   try {
     const request =
       proxy.proto === 'http'
@@ -241,6 +248,8 @@ export async function checkProxy(proxy, options = {}) {
         };
       } catch (e) {
         lastError = e && e.message ? e.message : String(e);
+        // 握手阶段就失败 = 代理本身不可达，换目标站也没用，直接判定死亡
+        if (e && e.stage === 'handshake') return { alive: false, latencyMs: Date.now() - started, exitIp: null, status: 0, error: lastError };
       }
     }
   }

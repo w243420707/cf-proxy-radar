@@ -45,7 +45,7 @@ a:hover{text-decoration:underline}
     <div><span class="k">账号</span><b>admin</b></div>
     <div><span class="k">密码</span><b>admin123</b>（建议登录后立刻改）</div>
     <div><span class="k">仓库</span><a href="https://github.com/w243420707/cf-proxy-radar">cf-proxy-radar</a></div>
-    <div><span class="k">本次验证</span><b>v2.5.0 · 订阅搜集质量 + 节点混显</b></div>
+    <div><span class="k">本次验证</span><b>v2.5.1 · TCP 预筛 + 内核提速</b></div>
   </div>
 
   <div class="step">
@@ -185,6 +185,35 @@ a:hover{text-decoration:underline}
       <h3>可用代理列表出现订阅节点</h3>
       <p>「可用代理」页看底部表格，并用协议下拉选 <code>VMESS</code> / <code>SS</code> 等。</p>
       <div class="exp">表格里同时有 HTTP/SOCKS 和 vmess/vless/ss/trojan 等节点，节点行显示节点名（悬停看 server:port）；点「复制」拿到的是 <code>vmess://</code> / <code>ss://</code> 这类可直接导入客户端的分享链接，不是 <code>vmess://host:port</code> 这种无效串。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">16</div>
+    <div>
+      <h3>版本号与预筛统计</h3>
+      <p>登录后看顶栏版本徽标，并在浏览器控制台或命令行取响应头：</p>
+      <pre>curl -sI https://proxytest.114431.xyz/api/state | grep -i x-diag</pre>
+      <div class="exp">徽标显示 <code>v2.5.1</code>，<code>X-Diag</code> 里有 <code>precheck=总数/通过/跳过/耗时ms</code>；跑过一轮后「跳过」一般大于 0，耗时是几百毫秒到几秒，不是几十秒。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">17</div>
+    <div>
+      <h3>节点检测明显变快，进度不再冻结</h3>
+      <p>点「立即检测」，等阶段进入 <code>node</code> / <code>node-geo</code>，对比升级前同一批订阅节点的耗时；盯「本轮检测」数字看一分钟。</p>
+      <div class="exp">不再出现「接近一分钟才多一个节点」；数字持续上涨，不会卡在某一个值几十秒不动。被预筛跳过的节点不在「可用代理」底部表格、不写进结果表，但节点清单里还在（下次网络好还能测）。</div>
+      <div class="exp warn">若发现可用节点被误杀：设置 → 检测参数 → TCP 预筛选「关闭」保存，下一轮即回到老行为。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">18</div>
+    <div>
+      <h3>UDP 节点不被误杀，停止仍生效</h3>
+      <p>订阅里若有 hysteria2 / tuic 节点，即使它们所在主机 TCP 不通，也应照常进入内核检测；在预筛和内核检测两个阶段分别点一次「停止」。</p>
+      <div class="exp">UDP 节点仍出现在检测结果里（错误不是「预筛跳过」）；两次停止都能在几秒内回到「空闲」并显示「用户手动停止」，服务器上不留 mihomo 进程。</div>
     </div>
   </div>
 

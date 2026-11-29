@@ -293,6 +293,9 @@ APP_BODY = r"""
       <div class="panel hide" id="tab-params">
         <div class="row"><span class="lab">单条超时 (ms)</span><input id="timeoutMs" type="number" min="500" max="10000" step="500" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="saveTimeout">保存</button></div>
         <div class="row"><span class="lab">并发数</span><input id="checkWorkers" type="number" min="5" max="200" step="5" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="saveWorkers">保存</button><span class="muted" style="font-size:12px">同时探测的代理数，越大越快但更耗资源</span></div>
+        <div class="row"><span class="lab">TCP 预筛</span><select id="precheckEnabled"><option value="1">开启（推荐）</option><option value="0">关闭</option></select><button id="savePrecheckEnabled">保存</button><span class="muted" style="font-size:12px">先用高并发连节点的地址和端口，连不通的本轮直接跳过；关掉则回到老行为</span></div>
+        <div class="row"><span class="lab">预筛并发数</span><input id="precheckWorkers" type="number" min="1" max="1000" step="16" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="savePrecheckWorkers">保存</button><span class="muted" style="font-size:12px">默认 256，越大越快但更耗资源</span></div>
+        <div class="row"><span class="lab">内核每批节点数</span><input id="nodeBatch" type="number" min="16" max="64" step="8" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="saveNodeBatch">保存</button><span class="muted" style="font-size:12px">默认 32；越大越快，坏节点多时反而更慢</span></div>
         <div class="row"><span class="lab">运行间隔（分钟）</span><input id="runIntervalMin" type="number" min="1" step="1" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="saveInterval">保存</button><span class="muted" style="font-size:12px">从上轮跑完开始计时，最小 1 分钟</span></div>
         <div class="row" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border)"><span class="lab">GitHub 自动搜集</span><select id="discoverEnabled"><option value="1">开启</option><option value="0">关闭</option></select><button id="saveDiscoverEnabled">保存</button></div>
         <div class="row"><span class="lab">搜集时刻</span><input id="discoverTime" type="time" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="saveDiscoverTime">保存</button><span class="muted" style="font-size:12px">本地时区，24 小时制，每天到点搜一次</span></div>
@@ -479,6 +482,9 @@ function loadState(){
     S.runId=d.runId||0;S.summary=d.summary||[];
     el('timeoutMs').value=d.timeoutMs;el('runIntervalMin').value=d.runIntervalMin;
     el('checkWorkers').value=d.checkWorkers||80;
+    el('precheckEnabled').value=d.precheckEnabled?'1':'0';
+    el('precheckWorkers').value=d.precheckWorkers||256;
+    el('nodeBatch').value=d.nodeBatch||32;
     el('discoverEnabled').value=d.discoverEnabled?'1':'0';
     el('discoverTime').value=d.discoverTime||'03:30';
     el('discoverDailyCap').value=d.discoverDailyCap||10;
@@ -785,6 +791,18 @@ el('saveTimeout').onclick=function(){
 };
 el('saveWorkers').onclick=function(){
   api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({checkWorkers:Number(el('checkWorkers').value)})})
+    .then(function(){toast('已保存');});
+};
+el('savePrecheckEnabled').onclick=function(){
+  api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({precheckEnabled:el('precheckEnabled').value})})
+    .then(function(){toast('已保存');});
+};
+el('savePrecheckWorkers').onclick=function(){
+  api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({precheckWorkers:Number(el('precheckWorkers').value)})})
+    .then(function(){toast('已保存');});
+};
+el('saveNodeBatch').onclick=function(){
+  api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({nodeBatch:Number(el('nodeBatch').value)})})
     .then(function(){toast('已保存');});
 };
 el('saveInterval').onclick=function(){

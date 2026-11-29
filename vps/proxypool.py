@@ -32,7 +32,7 @@ from nodes import (
     export_v2ray, export_clash, export_singbox, node_display_name,
 )
 from cores import (
-    core_status, ensure_cores, probe_nodes, validate_singbox,
+    core_status, ensure_cores, probe_nodes, tcp_precheck, validate_singbox,
     StopRequested, stop_current_probe,
 )
 import urllib.request
@@ -42,13 +42,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.5.0"
+VERSION = "2.5.1"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
 DEF_TIMEOUT_MS = 1500
 DEF_WORKERS = 80
 DEF_BATCH = 400
+DEF_PRECHECK_WORKERS = 256
 IP_RE = re.compile(r"^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$")
 
 # 探测目标：必须是稳定、非 Cloudflare、支持明文 HTTP 的站点
@@ -60,7 +61,7 @@ TARGETS = [
 # 批量扫描只打前两个：ip-api 免费线路经常 3 秒以上，留着它等于给每条死代理加钱
 FAST_TARGETS = TARGETS[:2]
 # 这些错误说明代理这一端就废了，换目标重试纯属浪费超时
-DEAD_ERRORS = ("refused", "rejected", "auth", "not socks", "cannot connect", "unreachable", "no route", "name or service")
+DEAD_ERRORS = ("refused", "rejected", "auth", "not socks", "cannot connect", "unreachable", "no route", "name or service", "timeout:read")
 
 DEFAULT_SOURCE = "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/all/data.txt"
 
@@ -505,6 +506,24 @@ def _extract_ip(body):
     return first if IP_RE.match(first) else None
 
 
+def _recv_exact(sock, n, deadline):
+    """读满 n 字节，每次 recv 按剩余 deadline 设超时，避免多次握手累积超时。"""
+    buf = b""
+    while len(buf) < n:
+        remain = deadline - time.time()
+        if remain <= 0:
+            raise RuntimeError("timeout:read")
+        sock.settimeout(remain)
+        try:
+            part = sock.recv(n - len(buf))
+        except socket.timeout:
+            raise RuntimeError("timeout:read")
+        if not part:
+            raise RuntimeError("socks handshake truncated")
+        buf += part
+    return buf
+
+
 def _socks5_handshake(sock, proxy, target, deadline):
     # 全类型节点走 mihomo 本地监听，不需要认证，传进来的字典可能没有
     # username/password 键；用 .get() 容错，别让缺键把整批节点判死。
@@ -512,7 +531,7 @@ def _socks5_handshake(sock, proxy, target, deadline):
     password = proxy.get("password") or ""
     methods = b"\x05\x02\x00\x02" if username else b"\x05\x01\x00"
     sock.sendall(methods)
-    head = sock.recv(2)
+    head = _recv_exact(sock, 2, deadline)
     if len(head) < 2 or head[0] != 5:
         raise RuntimeError("not socks5")
     if head[1] == 0xFF:
@@ -521,30 +540,30 @@ def _socks5_handshake(sock, proxy, target, deadline):
         u = username.encode()
         p = password.encode()
         sock.sendall(bytes([1, len(u)]) + u + bytes([len(p)]) + p)
-        ar = sock.recv(2)
+        ar = _recv_exact(sock, 2, deadline)
         if len(ar) < 2 or ar[1] != 0:
             raise RuntimeError("socks5 auth failed")
     host = target[0].encode()
     req = bytes([5, 1, 0, 3, len(host)]) + host + struct.pack("!H", target[1])
     sock.sendall(req)
-    rep = sock.recv(4)
+    rep = _recv_exact(sock, 4, deadline)
     if len(rep) < 4 or rep[1] != 0:
         raise RuntimeError("socks5 connect rejected")
     atyp = rep[3]
     if atyp == 1:
-        sock.recv(4 + 2)
+        _recv_exact(sock, 4 + 2, deadline)
     elif atyp == 4:
-        sock.recv(16 + 2)
+        _recv_exact(sock, 16 + 2, deadline)
     else:
-        ln = sock.recv(1)[0]
-        sock.recv(ln + 2)
+        ln = _recv_exact(sock, 1, deadline)[0]
+        _recv_exact(sock, ln + 2, deadline)
 
 
 def _socks4_handshake(sock, proxy, target, deadline):
     host = target[0].encode()
     req = bytes([4, 1]) + struct.pack("!H", target[1]) + bytes([0, 0, 0, 1]) + b"\x00" + host + b"\x00"
     sock.sendall(req)
-    rep = sock.recv(8)
+    rep = _recv_exact(sock, 8, deadline)
     if len(rep) < 8 or rep[1] != 0x5A:
         raise RuntimeError("socks4 rejected")
 
@@ -1472,6 +1491,36 @@ def run_pipeline(conn, reason="manual", stop_event=None):
                 node_items.append(node)
         ensure_active()
 
+        # --- TCP 预筛：先把连不上的节点剔掉，只跳过本轮，不写结果也不计分母
+        pre_total = len(node_items)
+        pre_skipped = 0
+        pre_ms = 0
+        if node_items and get_setting(conn, "precheck_enabled", "1") != "0":
+            ensure_active()
+            try:
+                pre_workers = max(1, min(1000, int(get_setting(
+                    conn, "precheck_workers", str(DEF_PRECHECK_WORKERS)))))
+            except (TypeError, ValueError):
+                pre_workers = DEF_PRECHECK_WORKERS
+            pre_t0 = time.time()
+            try:
+                flags = tcp_precheck(node_items, timeout=max(0.3, min(1.2, timeout)),
+                                     workers=pre_workers, stop_event=stop_event)
+            except StopRequested:
+                raise
+            except Exception as exc:
+                # 预筛本身出错不能让整轮检测失败：全部放行，交给内核判断
+                sys.stderr.write("[precheck] 预筛异常，全部放行：%s\n" % exc)
+                flags = [True] * len(node_items)
+            node_items = [n for n, ok in zip(node_items, flags) if ok]
+            pre_skipped = pre_total - len(node_items)
+            pre_ms = int((time.time() - pre_t0) * 1000)
+            ensure_active()
+        set_setting(conn, "last_precheck", json.dumps({
+            "ts": int(time.time() * 1000), "total": pre_total,
+            "passed": len(node_items), "skipped": pre_skipped, "ms": pre_ms,
+        }, ensure_ascii=False))
+
         all_rows = conn.execute(
             "SELECT id, proto, host, port, username, password, fail_streak FROM proxies WHERE last_seen >= ? ORDER BY id",
             (started,),
@@ -1547,27 +1596,32 @@ def run_pipeline(conn, reason="manual", stop_event=None):
             node_alive = 0
             node_checked = 0
 
-            def save_node_chunk(offset, chunk_results):
+            node_by_id = {n["id"]: n for n in node_items}
+
+            def save_node_chunk(node_ids, chunk_results):
                 nonlocal node_alive, node_checked
                 if stop_event is not None and stop_event.is_set():
                     return
                 now = int(time.time() * 1000)
                 out = []
-                for j, res in enumerate(chunk_results):
-                    node = node_items[offset + j]
+                for nid, res in zip(node_ids, chunk_results):
+                    if nid not in node_by_id:
+                        continue
                     res = res or {}
                     is_alive = 1 if res.get("alive") else 0
                     out.append((
-                        run_id, node["id"], is_alive, int(res.get("latency_ms") or 0),
+                        run_id, nid, is_alive, int(res.get("latency_ms") or 0),
                         res.get("exit_ip"), str(res.get("error") or "")[:200], now,
                     ))
                     node_alive += is_alive
+                if not out:
+                    return
                 conn.executemany(
                     "INSERT OR REPLACE INTO node_results "
                     "(run_id, node_id, alive, latency_ms, exit_ip, error, checked_at) "
                     "VALUES (?,?,?,?,?,?,?)", out,
                 )
-                node_checked += len(chunk_results)
+                node_checked += len(out)
                 conn.execute(
                     "UPDATE runs SET checked=?, alive=?, phase='node-geo', updated_at=? "
                     "WHERE id=? AND phase NOT IN ('done','error')",
@@ -1577,7 +1631,11 @@ def run_pipeline(conn, reason="manual", stop_event=None):
 
             try:
                 node_workers = max(20, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))
-                probe_nodes(node_items, timeout=timeout, workers=node_workers,
+                try:
+                    node_batch = max(16, min(64, int(get_setting(conn, "node_batch", "32"))))
+                except (TypeError, ValueError):
+                    node_batch = 32
+                probe_nodes(node_items, timeout=timeout, workers=node_workers, batch=node_batch,
                             stop_event=stop_event, progress=save_node_chunk)
             except StopRequested:
                 raise
@@ -1585,7 +1643,7 @@ def run_pipeline(conn, reason="manual", stop_event=None):
                 sys.stderr.write("[node] 测活异常：%s\n" % exc)
                 node_alive = 0
                 node_checked = 0
-                save_node_chunk(0, [
+                save_node_chunk([n["id"] for n in node_items], [
                     {"alive": False, "latency_ms": 0, "exit_ip": None,
                      "error": ("测活异常：%s" % exc)[:200]}
                     for _ in node_items
@@ -2267,8 +2325,16 @@ class Handler(BaseHTTPRequestHandler):
                 "%s x%d" % ((r["e"] or "none").encode("ascii", "replace").decode()[:60], r["c"])
                 for r in errs
             )
-            extra["X-Diag"] = "sources=%d nodes=%d alive=%d results=%d err=[%s]" % (
-                src, total_nodes, nrow["a"] or 0, nrow["c"] or 0, top,
+            try:
+                pc = json.loads(get_setting(self.conn, "last_precheck", "{}"))
+                pc_text = "%s/%s/%s/%sms" % (
+                    pc.get("total", 0), pc.get("passed", 0),
+                    pc.get("skipped", 0), pc.get("ms", 0),
+                )
+            except Exception:
+                pc_text = "off"
+            extra["X-Diag"] = "sources=%d nodes=%d alive=%d results=%d precheck=%s err=[%s]" % (
+                src, total_nodes, nrow["a"] or 0, nrow["c"] or 0, pc_text, top,
             )
         except Exception:
             pass
@@ -2406,6 +2472,9 @@ class Handler(BaseHTTPRequestHandler):
                     "timeoutMs": int(get_setting(self.conn, "timeout_ms", str(DEF_TIMEOUT_MS))),
                     "checkWorkers": int(get_setting(self.conn, "check_workers", str(DEF_WORKERS))),
                     "checkBatch": int(get_setting(self.conn, "check_batch", str(DEF_BATCH))),
+                    "precheckEnabled": get_setting(self.conn, "precheck_enabled", "1") != "0",
+                    "precheckWorkers": int(get_setting(self.conn, "precheck_workers", str(DEF_PRECHECK_WORKERS))),
+                    "nodeBatch": int(get_setting(self.conn, "node_batch", "32")),
                     "discoverEnabled": discover_enabled(self.conn),
                     "discoverTime": discover_time(self.conn),
                     "discoverDailyCap": discover_daily_cap(self.conn),
@@ -2681,6 +2750,13 @@ class Handler(BaseHTTPRequestHandler):
                 set_setting(self.conn, "check_workers", str(min(200, max(5, int(body["checkWorkers"])))))
             if "checkBatch" in body:
                 set_setting(self.conn, "check_batch", str(min(1000, max(50, int(body["checkBatch"])))))
+            if "precheckEnabled" in body:
+                on = str(body["precheckEnabled"]).lower() in ("1", "true", "on", "yes")
+                set_setting(self.conn, "precheck_enabled", "1" if on else "0")
+            if "precheckWorkers" in body:
+                set_setting(self.conn, "precheck_workers", str(min(1000, max(1, int(body["precheckWorkers"])))))
+            if "nodeBatch" in body:
+                set_setting(self.conn, "node_batch", str(min(64, max(16, int(body["nodeBatch"])))))
             if "discoverEnabled" in body:
                 on = str(body["discoverEnabled"]).lower() in ("1", "true", "on", "yes")
                 set_setting(self.conn, "discover_enabled", "1" if on else "0")

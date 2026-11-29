@@ -20,7 +20,11 @@ RUN_DIR = os.path.join(BASE_DIR, "run")
 PID_FILE = os.path.join(RUN_DIR, "mihomo.pid")
 PORT_BASE = 39000
 PORT_SPAN = 100
-MAX_BATCH = 16
+MAX_BATCH = 32
+KERNEL_WAIT_SEC = 3.0
+UDP_PROTOS = frozenset(("hysteria", "hysteria2", "hy2", "tuic"))
+DEF_PRECHECK_WORKERS = 256
+DEF_PRECHECK_TIMEOUT = 1.2
 ACTIVE_PROC = None
 ACTIVE_LOCK = threading.Lock()
 
@@ -315,12 +319,19 @@ def _proxy_block(name, node):
 
 
 def _mihomo_config(nodes, base):
+    """返回 (配置文本, 可用节点在原列表中的位置)。
+
+    内核不认的节点不再产生 listener；调用方据此对齐等待端口与结果位置，
+    避免为不存在的 listener 空等整个 deadline。
+    """
     blocks = []
     listeners = []
+    valid = []
     for i, node in enumerate(nodes):
         block = _proxy_block("n%d" % i, node)
         if not block:
             continue
+        valid.append(i)
         blocks.append(block)
         listeners.append(
             '  - {name: "in%d", type: socks, listen: 127.0.0.1, port: %d, proxy: "n%d"}'
@@ -329,7 +340,8 @@ def _mihomo_config(nodes, base):
     # listener 已用 proxy: 指定出口，不需要 global 模式（global 模式又没配全局
     # proxy 时，部分内核版本会直接拒载）。用默认 rule 模式 + MATCH,DIRECT 最稳。
     head = ["log-level: silent", "proxies:"]
-    return "\n".join(head + blocks + ["listeners:"] + listeners + ["rules:", "  - MATCH,DIRECT", ""])
+    text = "\n".join(head + blocks + ["listeners:"] + listeners + ["rules:", "  - MATCH,DIRECT", ""])
+    return text, valid
 
 
 def _port_free(base, span):
@@ -373,6 +385,67 @@ def _wait_ports(ports, deadline, proc=None, stop_event=None):
     return True
 
 
+def _tcp_probe_one(node, timeout):
+    """连一个节点的 host:port。DNS 在本线程解析，外层 wait 负责兜底超时。"""
+    host = node.get("server")
+    try:
+        port = int(node.get("port") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not host or not (0 < port < 65536):
+        return False
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    except Exception:
+        return False
+    for family, stype, proto, _canon, sa in infos:
+        s = None
+        try:
+            s = socket.socket(family, stype, proto)
+            s.settimeout(timeout)
+            if s.connect_ex(sa) == 0:
+                return True
+        except Exception:
+            pass
+        finally:
+            if s is not None:
+                s.close()
+    return False
+
+
+def tcp_precheck(nodes, timeout=DEF_PRECHECK_TIMEOUT, workers=DEF_PRECHECK_WORKERS,
+                 stop_event=None):
+    """高并发 TCP 预筛，返回与 nodes 等长的通过标记。
+
+    UDP 协议（hysteria/tuic 等）一律放行：TCP 连不通不代表节点不可用。
+    DNS 解析不受 socket timeout 约束，所以用 wait() 设 wall-clock 硬上限，
+    避免个别卡住的解析把整轮拖死。
+    """
+    flags = [True] * len(nodes)
+    if not nodes:
+        return flags
+    from concurrent.futures import ThreadPoolExecutor, wait
+
+    tasks = {}
+    ex = ThreadPoolExecutor(max_workers=max(1, min(workers, len(nodes))))
+    try:
+        for i, node in enumerate(nodes):
+            if str(node.get("proto") or "").lower() in UDP_PROTOS:
+                continue
+            tasks[ex.submit(_tcp_probe_one, node, timeout)] = i
+        wait(tasks, timeout=timeout + 2.0)
+        for fut, i in tasks.items():
+            if stop_event is not None and stop_event.is_set():
+                raise StopRequested("用户手动停止")
+            try:
+                flags[i] = bool(fut.result()) if fut.done() else False
+            except Exception:
+                flags[i] = False
+    finally:
+        ex.shutdown(wait=False)
+    return flags
+
+
 def _stop(proc):
     if proc is None or proc.poll() is not None:
         return
@@ -384,7 +457,7 @@ def _stop(proc):
         except Exception:
             pass
     try:
-        proc.wait(timeout=3)
+        proc.wait(timeout=0.8)
     except Exception:
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
@@ -417,25 +490,41 @@ def sweep_stale():
 
 
 def _probe_chunk(chunk, results, offset, timeout, workers, mihomo, pp, depth=0,
-                 stop_event=None, progress=None):
+                 stop_event=None, progress=None, indices=None):
     """启动一个 mihomo 进程探完 chunk；若内核拒载整份配置，对半拆开重试。
 
-    这样某个节点字段非法只会被单独隔离，不会拖垮同批其它节点。
+    results / indices 用节点列表中的全局位置寻址；progress 收到的是节点 id 与结果，
+    这样拆分后的子集也不会把结果写到别的节点上。
     """
     global ACTIVE_PROC
     if not chunk:
         return
     if stop_event is not None and stop_event.is_set():
         raise StopRequested("用户手动停止")
+    if indices is None:
+        indices = list(range(offset, offset + len(chunk)))
+    ids = [n.get("id", indices[i]) if isinstance(n, dict) else indices[i]
+           for i, n in enumerate(chunk)]
+
     os.makedirs(RUN_DIR, exist_ok=True)
     base = _pick_base(len(chunk))
     cfg_path = os.path.join(RUN_DIR, "mihomo-%d.yaml" % os.getpid())
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        f.write(_mihomo_config(chunk, base))
-
     proc = None
     log_path = os.path.join(RUN_DIR, "mihomo-launch.log")
+    valid = []
     try:
+        cfg_text, valid = _mihomo_config(chunk, base)
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            f.write(cfg_text)
+        invalid = [i for i in range(len(chunk)) if i not in valid]
+        for i in invalid:
+            results[indices[i]] = {"alive": False, "latency_ms": 0,
+                                   "exit_ip": None, "error": "unsupported protocol"}
+        if invalid and progress is not None:
+            progress([ids[i] for i in invalid], [results[indices[i]] for i in invalid])
+        if not valid:
+            return
+
         with open(log_path, "w", encoding="utf-8", errors="replace") as logf:
             proc = subprocess.Popen(
                 [mihomo, "-f", cfg_path],
@@ -447,8 +536,8 @@ def _probe_chunk(chunk, results, offset, timeout, workers, mihomo, pp, depth=0,
             f.write(str(proc.pid))
         with ACTIVE_LOCK:
             ACTIVE_PROC = proc
-        ports = [base + i for i in range(len(chunk))]
-        if not _wait_ports(ports, time.time() + 8, proc, stop_event):
+        ports = [base + i for i in valid]
+        if not _wait_ports(ports, time.time() + KERNEL_WAIT_SEC, proc, stop_event):
             if stop_event is not None and stop_event.is_set():
                 raise StopRequested("用户手动停止")
             detail = ""
@@ -458,39 +547,44 @@ def _probe_chunk(chunk, results, offset, timeout, workers, mihomo, pp, depth=0,
             except Exception:
                 pass
             err = ("内核拒绝配置: " + detail) if detail else "mihomo 启动超时"
-            # 单节点还起不来，就是它自己的问题，不再拆
-            if len(chunk) == 1:
-                results[offset] = {"alive": False, "latency_ms": 0, "exit_ip": None, "error": err}
+            if len(valid) == 1:
+                i = valid[0]
+                results[indices[i]] = {"alive": False, "latency_ms": 0, "exit_ip": None, "error": err}
                 if progress is not None:
-                    progress(offset, results[offset:offset + 1])
+                    progress([ids[i]], [results[indices[i]]])
                 return
-            # 对半拆开各自重试：坏的那一半会继续拆到单节点，好的一半正常探活
-            mid = len(chunk) // 2
+            mid = len(valid) // 2
             _stop(proc)
             proc = None
-            _probe_chunk(chunk[:mid], results, offset, timeout, workers, mihomo, pp, depth + 1,
-                         stop_event, progress)
-            _probe_chunk(chunk[mid:], results, offset + mid, timeout, workers, mihomo, pp, depth + 1,
-                         stop_event, progress)
+            for part in (valid[:mid], valid[mid:]):
+                _probe_chunk([chunk[i] for i in part], results, offset, timeout, workers,
+                             mihomo, pp, depth + 1, stop_event, progress,
+                             [indices[i] for i in part])
             return
 
-        proxies = [{"id": i, "proto": "socks5", "host": "127.0.0.1", "port": base + i}
-                   for i in range(len(chunk))]
+        proxies = [{"id": ids[i], "proto": "socks5", "host": "127.0.0.1", "port": base + i}
+                   for i in valid]
         probed = pp.check_proxies_batch(proxies, timeout, workers=workers, stop_event=stop_event)
         if stop_event is not None and stop_event.is_set():
             raise StopRequested("用户手动停止")
-        for i in range(len(chunk)):
-            results[offset + i] = probed.get(i) or {
-                "alive": False, "latency_ms": 0, "exit_ip": None, "error": "timeout"}
+        out = []
+        for i in valid:
+            res = probed.get(ids[i]) or {"alive": False, "latency_ms": 0,
+                                         "exit_ip": None, "error": "timeout"}
+            results[indices[i]] = res
+            out.append(res)
         if progress is not None:
-            progress(offset, results[offset:offset + len(chunk)])
+            progress([ids[i] for i in valid], out)
     except StopRequested:
         raise
     except Exception as exc:
-        for i in range(len(chunk)):
-            results[offset + i] = {"alive": False, "latency_ms": 0, "exit_ip": None, "error": str(exc)[:120]}
+        out = []
+        for i in (valid or list(range(len(chunk)))):
+            results[indices[i]] = {"alive": False, "latency_ms": 0,
+                                   "exit_ip": None, "error": str(exc)[:120]}
+            out.append(results[indices[i]])
         if progress is not None:
-            progress(offset, results[offset:offset + len(chunk)])
+            progress([ids[i] for i in (valid or range(len(chunk)))], out)
     finally:
         with ACTIVE_LOCK:
             if ACTIVE_PROC is proc:

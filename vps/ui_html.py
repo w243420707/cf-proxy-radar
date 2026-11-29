@@ -98,6 +98,19 @@ h2 .n{color:var(--muted);font-weight:400;font-size:12px}
 .kpi .k{font-size:12px;color:var(--muted)}
 .kpi .v{font-size:23px;font-weight:500;letter-spacing:-.01em;margin-top:2px}
 .kpi .v.sm{font-size:13.5px;font-weight:400;padding-top:6px}
+/* 上下留白取整行高（21px），滚到底时顶行刚好对齐，不会露出半截字 */
+.logbox{height:212px;overflow-y:auto;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
+  padding:21px 12px 0;font-family:var(--mono);font-size:12px;line-height:21px;scrollbar-width:thin}
+.logbox .empty{color:var(--muted);font-family:var(--sans);font-size:12.5px}
+.logline{display:flex;gap:8px;white-space:pre-wrap;word-break:break-all}
+.logline .t{color:var(--muted);flex:none}
+.logline .m{flex:1;min-width:0}
+.logline.ok .m{color:var(--ok)}
+.logline.bad .m{color:var(--bad)}
+.logline.warn .m{color:var(--warn)}
+.logline.info .m{color:var(--text)}
+.loghead{display:flex;align-items:baseline;gap:10px;margin:16px 0 8px}
+.loghead h2{margin:0}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(158px,1fr));gap:10px}
 .cc{position:relative;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:11px 12px;cursor:pointer;transition:border-color .15s,transform .15s}
 .cc:hover{border-color:var(--accent);transform:translateY(-1px)}
@@ -208,6 +221,11 @@ APP_BODY = r"""
         <div class="kpi"><div class="k">可用率</div><div class="v" id="kRate">—</div></div>
         <div class="kpi"><div class="k">上次完成</div><div class="v sm" id="kLast">—</div></div>
       </div>
+      <div class="loghead">
+        <h2>运行日志</h2>
+        <span class="muted" style="font-size:12px">最近 100 条，只在内存里、不写库，服务重启即清空</span>
+      </div>
+      <div class="logbox" id="logBox"><span class="empty">暂无日志</span></div>
       <h2>按地区分布 <span class="n" id="ccCount"></span></h2>
       <div class="grid" id="countries"><div class="muted">加载中…</div></div>
     </section>
@@ -344,7 +362,7 @@ APP_BODY = r"""
 """
 
 APP_JS = r"""
-var S={runId:0,page:1,size:50,country:'',region:'',total:0,summary:[],view:'dashboard',active:null};
+var S={runId:0,page:1,size:50,country:'',region:'',total:0,summary:[],view:'dashboard',active:null,logSeq:0};
 function el(id){return document.getElementById(id);}
 // 除登录框外，所有输入框一律禁掉浏览器 / 密码管理器的自动填充。
 // autocomplete="off" 大多数浏览器不认，new-password 才真正不填；再补
@@ -896,6 +914,36 @@ function schedulePoll(){
   },S.active?5000:20000);
 }
 schedulePoll();
+
+// 运行日志：只在内存里，页面保留最近 100 条；日志窗口和状态轮询互相独立，
+// 检测在后台跑、页面在别的标签页也能接着看。
+function clk(ts){var d=new Date(ts);function p(n){return n<10?'0'+n:''+n;}return p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());}
+function clearLog(){el('logBox').innerHTML='<span class="empty">暂无日志</span>';}
+function renderLogs(rows){
+  var box=el('logBox'),empty=box.querySelector('.empty');
+  if(empty)box.innerHTML='';
+  // 用户往上翻看旧日志时不要硬拽回底部，只有本来就贴着底部才自动跟随
+  var stick=box.scrollHeight-box.scrollTop-box.clientHeight<40;
+  rows.forEach(function(r){
+    var line=document.createElement('div');line.className='logline '+(r.kind||'info');
+    var t=document.createElement('span');t.className='t';t.textContent=clk(r.ts);
+    var m=document.createElement('span');m.className='m';m.textContent=r.msg;
+    line.appendChild(t);line.appendChild(m);box.appendChild(line);
+  });
+  while(box.children.length>100)box.removeChild(box.firstChild);
+  if(stick)box.scrollTop=box.scrollHeight;
+}
+function pollLog(){
+  if(document.hidden)return;
+  api('/api/log?after='+S.logSeq).then(function(d){
+    if(!d)return;
+    if(d.seq<S.logSeq){S.logSeq=0;clearLog();}   // 服务重启过，seq 归零
+    S.logSeq=d.seq;
+    if(d.rows&&d.rows.length)renderLogs(d.rows);
+  }).catch(function(){});
+}
+setInterval(pollLog,1200);
+pollLog();
 """
 
 APP_HTML = (

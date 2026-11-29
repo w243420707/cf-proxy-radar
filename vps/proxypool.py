@@ -26,6 +26,7 @@ import struct
 import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from nodes import (
     detect_subscription, parse_share_link, parse_subscription, node_fingerprint,
@@ -42,7 +43,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.5.1"
+VERSION = "2.5.2"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -295,6 +296,50 @@ def discover_stale_days(conn):
         return min(60, max(1, int(get_setting(conn, "discover_stale_days", "7"))))
     except (TypeError, ValueError, OverflowError):
         return 7
+
+
+# ---------------------------------------------------------------- 运行日志（只在内存）
+# 只给仪表盘看个热闹：环形缓冲、不写库、不落盘，进程重启就清空。
+# 上限固定 100 条（约 40KB），页面也只看这 100 条，不会随运行时长膨胀。
+LOG_LOCK = threading.Lock()
+LOG_SEQ = 0
+LOG_LINES = deque(maxlen=100)
+LOG_TAIL = 100
+
+
+def push_log(msg, kind="info"):
+    """写一条运行日志。kind: info / ok / bad / warn。"""
+    global LOG_SEQ
+    with LOG_LOCK:
+        LOG_SEQ += 1
+        LOG_LINES.append({
+            "seq": LOG_SEQ,
+            "ts": int(time.time() * 1000),
+            "kind": kind,
+            "msg": str(msg)[:400],
+        })
+        return LOG_SEQ
+
+
+def recent_logs(after=0, limit=LOG_TAIL):
+    """取 after 之后的日志（增量轮询），最多 limit 条。"""
+    limit = max(1, min(LOG_LINES.maxlen or LOG_TAIL, int(limit or LOG_TAIL)))
+    with LOG_LOCK:
+        seq = LOG_SEQ
+        items = [x for x in LOG_LINES if x["seq"] > after]
+    return seq, items[-limit:]
+
+
+def _fmt_duration(ms):
+    """毫秒 → 12s / 3m05s / 1h20m，日志和收尾提示用。"""
+    s = max(0, int((ms or 0) // 1000))
+    if s < 60:
+        return "%ds" % s
+    m, s = divmod(s, 60)
+    if m < 60:
+        return "%dm%02ds" % (m, s)
+    h, m = divmod(m, 60)
+    return "%dh%02dm" % (h, m)
 
 
 # ---------------------------------------------------------------- AI 翻译配置
@@ -644,8 +689,11 @@ def check_proxy(proxy, timeout=2.0, targets=None):
     }
 
 
-def check_proxies_batch(proxies, timeout, workers=80, stop_event=None):
-    """并发探测一批代理，返回 {proxy_id: result}；停止时不再等待整批跑完。"""
+def check_proxies_batch(proxies, timeout, workers=80, stop_event=None, on_result=None):
+    """并发探测一批代理，返回 {proxy_id: result}；停止时不再等待整批跑完。
+
+    on_result(proxy, result) 每出一个结果就回调一次，供仪表盘日志实时显示。
+    """
     results = {}
     if not proxies:
         return results
@@ -654,17 +702,23 @@ def check_proxies_batch(proxies, timeout, workers=80, stop_event=None):
     workers = max(1, min(workers, len(proxies)))
     ex = ThreadPoolExecutor(max_workers=workers)
     try:
-        futures = {ex.submit(check_proxy, p, timeout, FAST_TARGETS): p["id"] for p in proxies}
+        futures = {ex.submit(check_proxy, p, timeout, FAST_TARGETS): p for p in proxies}
         for fut in as_completed(futures):
             if stop_event is not None and stop_event.is_set():
                 for pending in futures:
                     pending.cancel()
                 break
-            pid = futures[fut]
+            proxy = futures[fut]
             try:
-                results[pid] = fut.result()
+                res = fut.result()
             except Exception as exc:
-                results[pid] = {"alive": False, "latency_ms": 0, "exit_ip": None, "error": str(exc)}
+                res = {"alive": False, "latency_ms": 0, "exit_ip": None, "error": str(exc)}
+            results[proxy["id"]] = res
+            if on_result is not None:
+                try:
+                    on_result(proxy, res)
+                except Exception:
+                    pass
     finally:
         ex.shutdown(wait=False)
     return results
@@ -911,6 +965,7 @@ def _resolve_places(conn, pairs):
                 )
             else:
                 out = samples[0]
+            added = []
             for src, zh in zip(chunk, out):
                 zh = (zh or "").strip()
                 # 模型可能返回「1. 莫尔黑德城」这种带序号的，去掉前缀
@@ -921,6 +976,11 @@ def _resolve_places(conn, pairs):
                         (src, zh, int(time.time() * 1000)),
                     )
                     resolved[src] = zh
+                    added.append(src)
+            if added:
+                sample = "、".join("%s→%s" % (s, resolved[s]) for s in added[:3])
+                push_log("地名翻译 %d 条：%s%s" % (
+                    len(added), sample, " 等" if len(added) > 3 else ""))
     return resolved
 
 
@@ -1335,10 +1395,29 @@ def fetch_source(source):
 
 
 def fetch_sources(sources):
+    """并发拉取，仅用于「清理无效源」这种低频批量操作（几十个源串行会等到天荒地老）。"""
     if not sources:
         return []
     with ThreadPoolExecutor(max_workers=min(8, len(sources))) as ex:
         return list(ex.map(fetch_source, sources))
+
+
+def iter_fetched_sources(sources):
+    """串行逐个拉取，供每轮 ingest 使用。
+
+    并发拉取时所有响应体同时躺在内存里，订阅源动辄几 MB，8 路并发峰值能到几十 MB；
+    串行下一个源解析完就丢弃正文，峰值只留一个。代价是总耗时变长（单源超时 30s）。
+    """
+    for source in sources:
+        yield fetch_source(source)
+
+
+def short_url(url, width=68):
+    """日志里只留 host+path，太长就截断。"""
+    text = re.sub(r"^https?://", "", str(url or ""))
+    if len(text) <= width:
+        return text
+    return text[: width - 1] + "…"
 
 
 def parse_source_nodes(text):
@@ -1377,6 +1456,7 @@ def run_pipeline(conn, reason="manual", stop_event=None):
     )
     conn.commit()
     run_id = cur.lastrowid
+    push_log("开始检测轮次 #%d（%s）" % (run_id, "手动" if reason == "manual" else "定时"))
     timeout = float(get_setting(conn, "timeout_ms", str(DEF_TIMEOUT_MS))) / 1000.0
 
     def ensure_active():
@@ -1404,39 +1484,51 @@ def run_pipeline(conn, reason="manual", stop_event=None):
 
     try:
         ensure_active()
-        # --- ingest：所有源拉一次，再按内容自动判定是普通列表还是订阅
+        # --- ingest：串行逐个源拉取，拉到就解析、解析完丢正文，内存峰值只留一个源
         sources = [dict(r) for r in conn.execute(
             "SELECT id, url FROM sources WHERE enabled = 1 ORDER BY id")]
+        push_log("开始拉取 %d 个源（串行，逐个下载）" % len(sources))
 
-        fetched = fetch_sources(sources)
-        ensure_active()
-
-        now = int(time.time() * 1000)
         unique = {}
         sub_items = []
         node_counts = {}
         failed_sids = set()
-        for source, text, ok in fetched:
+        for idx, source in enumerate(sources, 1):
+            ensure_active()
+            label = "%d/%d %s" % (idx, len(sources), short_url(source["url"]))
+            push_log("↓ " + label)
+            t0 = time.time()
+            _source, text, ok = fetch_source(source)
             sid = source["id"]
             if not ok:
                 failed_sids.add(sid)
+                push_log("✗ %s 拉取失败（%.1fs）" % (label, time.time() - t0), "bad")
                 continue
             kind, items, parse_failed = parse_source_nodes(text)
+            text = ""  # 解析完立刻丢掉正文，别让几十个订阅正文同时驻留
             if parse_failed:
                 failed_sids.add(sid)
+                push_log("✗ %s 解析失败（%.1fs）" % (label, time.time() - t0), "bad")
                 continue
             node_counts[sid] = len(items)
             conn.execute("UPDATE sources SET kind=? WHERE id=?", (kind, sid))
             if kind == "sub":
                 sub_items.extend((sid, fp, item) for fp, item in items)
-                continue
-            for _fp, item in items:
-                # 带上来源 id：普通 txt 代理池也要能归因到源，供「7 天无存活」淘汰使用
-                unique[(item["proto"], item["host"], item["port"], item["username"])] = (
-                    item, sid
-                )
+            else:
+                for _fp, item in items:
+                    # 带上来源 id：普通 txt 代理池也要能归因到源，供「7 天无存活」淘汰使用
+                    unique[(item["proto"], item["host"], item["port"], item["username"])] = (
+                        item, sid
+                    )
+            push_log(
+                "✓ %s %s %d 条 %.1fs" % (label, "订阅" if kind == "sub" else "列表", len(items), time.time() - t0),
+                "ok" if items else "warn",
+            )
         conn.commit()
         ensure_active()
+        push_log("拉取完成：普通代理 %d 个 · 订阅节点 %d 个" % (len(unique), len(sub_items)))
+        # 串行拉取可能跑了几分钟，入库时间用拉完的时刻，别用轮次开始时间
+        now = int(time.time() * 1000)
         if unique:
             conn.executemany(
                 "INSERT INTO proxies (proto, host, port, username, password, first_seen, last_seen, source_id) "
@@ -1520,6 +1612,9 @@ def run_pipeline(conn, reason="manual", stop_event=None):
             "ts": int(time.time() * 1000), "total": pre_total,
             "passed": len(node_items), "skipped": pre_skipped, "ms": pre_ms,
         }, ensure_ascii=False))
+        if pre_total:
+            push_log("TCP 预筛：%d 通过 / %d 跳过 · %.1fs" % (
+                len(node_items), pre_skipped, pre_ms / 1000.0))
 
         all_rows = conn.execute(
             "SELECT id, proto, host, port, username, password, fail_streak FROM proxies WHERE last_seen >= ? ORDER BY id",
@@ -1531,16 +1626,40 @@ def run_pipeline(conn, reason="manual", stop_event=None):
             (len(rows) + len(node_items), int(time.time() * 1000), run_id),
         )
         conn.commit()
+        push_log("开始检测：普通代理 %d 个 · 订阅节点 %d 个 · 并发 %d" % (
+            len(rows), len(node_items), max(5, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))))
 
         # --- check（分批并发）
         alive = checked = 0
         batch_size = max(50, int(get_setting(conn, "check_batch", str(DEF_BATCH))))
         workers = max(5, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))
         pending_geo, last_geo_at = [], 0.0
+        log_at = [0.0, 0.0]
+
+        def on_probe(proxy, res):
+            """每出一条检测结果就写日志，但限流：存活 0.7 秒一条，失败 3 秒留一条样例。
+
+            免费池里大半是死号，失败不采样的话日志会被 ✗ 刷满，看不到有效信息。
+            """
+            alive = bool(res.get("alive"))
+            slot = 0 if alive else 1
+            now_ts = time.time()
+            if now_ts - log_at[slot] < (0.7 if alive else 3.0):
+                return
+            log_at[slot] = now_ts
+            addr = "%s:%s" % (proxy["host"], proxy["port"])
+            if alive:
+                tail = (" · " + res["exit_ip"]) if res.get("exit_ip") else ""
+                push_log("✓ %s %dms%s" % (addr, int(res.get("latency_ms") or 0), tail), "ok")
+            else:
+                push_log("✗ %s %s" % (addr, res.get("error") or "超时"), "bad")
+
         for i in range(0, len(rows), batch_size):
             ensure_active()
             batch = [dict(r) for r in rows[i : i + batch_size]]
-            results = check_proxies_batch(batch, timeout, workers=workers, stop_event=stop_event)
+            results = check_proxies_batch(
+                batch, timeout, workers=workers, stop_event=stop_event, on_result=on_probe
+            )
 
             now = int(time.time() * 1000)
             out = []
@@ -1567,6 +1686,17 @@ def run_pipeline(conn, reason="manual", stop_event=None):
                 "UPDATE runs SET checked=?, alive=?, updated_at=? WHERE id=?", (checked, alive, now, run_id)
             )
             conn.commit()
+            # 每批小结一行：批次很大时日志里也能看出「还在动、存活多少」
+            lats = [x[3] for x in out if x[2]]
+            push_log(
+                "本批 %d 个：存活 %d · 平均 %s · 进度 %d/%d"
+                % (
+                    len(batch), len(ok_ids),
+                    ("%dms" % (sum(lats) / len(lats))) if lats else "—",
+                    checked, len(rows) + len(node_items),
+                ),
+                "ok" if ok_ids else "warn",
+            )
             ensure_active()
 
             # 边测边解析归属地：累积本批存活 IP，最多每 3 秒查一次（ip-api 免费限 45 次/分钟，
@@ -1591,12 +1721,14 @@ def run_pipeline(conn, reason="manual", stop_event=None):
                 "UPDATE runs SET phase='node', updated_at=? WHERE id=?", (node_now, run_id)
             )
             conn.commit()
+            push_log("开始内核测活：%d 个订阅节点" % len(node_items))
 
             alive_base = alive
             node_alive = 0
             node_checked = 0
 
             node_by_id = {n["id"]: n for n in node_items}
+            node_log_at = [0.0]
 
             def save_node_chunk(node_ids, chunk_results):
                 nonlocal node_alive, node_checked
@@ -1628,6 +1760,14 @@ def run_pipeline(conn, reason="manual", stop_event=None):
                     (checked + node_checked, alive_base + node_alive, now, run_id),
                 )
                 conn.commit()
+                # 内核测活一块一块出结果，限流到约 1 条/1.5 秒
+                if time.time() - node_log_at[0] >= 1.5:
+                    node_log_at[0] = time.time()
+                    push_log(
+                        "内核测活 %d/%d · 存活 %d"
+                        % (node_checked, len(node_items), node_alive),
+                        "ok" if node_alive else "warn",
+                    )
 
             try:
                 node_workers = max(20, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))
@@ -1675,6 +1815,8 @@ def run_pipeline(conn, reason="manual", stop_event=None):
             )
         ]
         ensure_active()
+        if ips:
+            push_log("解析 %d 个出口 IP 的归属地" % len(ips))
         geo_lookup(ips, conn)
         conn.execute(
             "UPDATE runs SET phase='finalize', updated_at=? WHERE id=?", (int(time.time() * 1000), run_id)
@@ -1706,6 +1848,8 @@ def run_pipeline(conn, reason="manual", stop_event=None):
         except Exception as exc:
             sys.stderr.write("[prune] 自动源淘汰失败：%s\n" % exc)
         cleanup_all(conn, allow_vacuum=False)
+        push_log("本轮完成：存活 %d / 检测 %d · 用时 %s" % (
+            alive, checked, _fmt_duration(done_at - started)), "ok")
         return run_id
     except Exception as exc:
         failed_at = int(time.time() * 1000)
@@ -1715,6 +1859,7 @@ def run_pipeline(conn, reason="manual", stop_event=None):
         )
         set_setting(conn, "last_finish_ts", str(failed_at))
         cleanup_all(conn, allow_vacuum=False)
+        push_log("本轮中止：%s" % (str(exc)[:160] or "未知原因"), "bad")
         return run_id
     finally:
         heartbeat_stop.set()
@@ -2425,6 +2570,15 @@ class Handler(BaseHTTPRequestHandler):
     def _api_get(self, path, qs):
         if not self._session():
             return self._json({"error": "未登录"}, 401)
+
+        if path == "/api/log":
+            # 增量拉日志：after 是前端已经拿到的最大 seq
+            try:
+                after = int((qs.get("after") or ["0"])[0])
+            except (TypeError, ValueError, OverflowError):
+                after = 0
+            seq, rows = recent_logs(after, LOG_TAIL)
+            return self._json({"seq": seq, "rows": rows})
 
         if path == "/api/state":
             reap_stale_run(self.conn)

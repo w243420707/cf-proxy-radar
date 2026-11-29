@@ -443,5 +443,83 @@ class TestAiRetry(unittest.TestCase):
         self.assertEqual(got.get("Tokyo"), "东京")
 
 
+class TestSerialFetch(unittest.TestCase):
+    def test_iter_sources_one_at_a_time(self):
+        state = {"now": 0, "peak": 0}
+        order = []
+
+        def fake_fetch(source):
+            state["now"] += 1
+            state["peak"] = max(state["peak"], state["now"])
+            order.append(source["id"])
+            time.sleep(0.01)  # 有耗时才能暴露并发
+            state["now"] -= 1
+            return source, "x", True
+
+        sources = [{"id": i, "url": "https://e.com/%d" % i} for i in range(5)]
+        with mock.patch.object(P, "fetch_source", side_effect=fake_fetch):
+            out = list(P.iter_fetched_sources(sources))
+        self.assertEqual(state["peak"], 1)  # 任何时刻只有一个在拉
+        self.assertEqual(order, [0, 1, 2, 3, 4])
+        self.assertEqual(len(out), 5)
+
+    def test_short_url(self):
+        self.assertEqual(P.short_url("https://a.com/sub/x"), "a.com/sub/x")
+        long = P.short_url("https://a.com/" + "x" * 200)
+        self.assertLessEqual(len(long), 68)
+        self.assertTrue(long.endswith("…"))
+
+
+class TestRunLog(unittest.TestCase):
+    def test_ring_keeps_tail(self):
+        start = P.LOG_SEQ
+        for i in range(170):
+            P.push_log("line %d" % i, "ok")
+        seq, rows = P.recent_logs(0)
+        self.assertEqual(seq, start + 170)
+        self.assertEqual(len(rows), 100)         # 固定上限，永不膨胀
+        self.assertEqual(rows[-1]["msg"], "line 169")
+        self.assertEqual(rows[0]["msg"], "line 70")
+        self.assertEqual(rows[0]["kind"], "ok")
+        self.assertGreater(rows[-1]["seq"], rows[0]["seq"])
+
+    def test_incremental_after(self):
+        P.push_log("first")
+        seq, _ = P.recent_logs(0)
+        P.push_log("second")
+        seq2, rows = P.recent_logs(seq)
+        self.assertGreater(seq2, seq)
+        self.assertEqual([r["msg"] for r in rows], ["second"])
+
+    def test_message_truncated(self):
+        P.push_log("x" * 1000)
+        _seq, rows = P.recent_logs(0)
+        self.assertEqual(len(rows[-1]["msg"]), 400)
+
+
+class TestProbeCallback(unittest.TestCase):
+    def test_on_result_fires_per_proxy(self):
+        def fake_check(p, timeout, targets):
+            return {"alive": p["id"] % 2 == 0, "latency_ms": 10, "exit_ip": None, "error": None}
+
+        seen = []
+        batch = [{"id": i, "host": "h%d" % i, "port": 8000 + i} for i in range(1, 5)]
+        with mock.patch.object(P, "check_proxy", side_effect=fake_check):
+            res = P.check_proxies_batch(batch, 1, workers=2, on_result=lambda p, r: seen.append(p["id"]))
+        self.assertEqual(sorted(seen), [1, 2, 3, 4])
+        self.assertEqual(set(res), {1, 2, 3, 4})
+
+    def test_callback_error_does_not_break_batch(self):
+        def fake_check(p, timeout, targets):
+            return {"alive": True, "latency_ms": 5, "exit_ip": None, "error": None}
+
+        def boom(_p, _r):
+            raise RuntimeError("log failed")
+
+        with mock.patch.object(P, "check_proxy", side_effect=fake_check):
+            res = P.check_proxies_batch([{"id": 1, "host": "h", "port": 1}], 1, on_result=boom)
+        self.assertEqual(res[1]["alive"], True)
+
+
 if __name__ == "__main__":
     unittest.main()

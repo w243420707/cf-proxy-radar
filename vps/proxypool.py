@@ -26,7 +26,7 @@ import struct
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from nodes import (
     detect_subscription, parse_share_link, parse_subscription, node_fingerprint,
     export_v2ray, export_clash, export_singbox, node_display_name,
@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -1305,6 +1305,51 @@ def render_txt_lines(nodes, basic_only=False, cc=None):
     return lines
 
 
+def fetch_source(source):
+    """拉一个源的内容。返回 (source, text, ok)：失败与空内容必须分开，否则会把抖动误判成零节点。"""
+    try:
+        req = urllib.request.Request(source["url"], headers={"User-Agent": "proxypool/2.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return source, resp.read().decode("utf-8", "replace"), True
+    except Exception:
+        return source, "", False
+
+
+def fetch_sources(sources):
+    if not sources:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(sources))) as ex:
+        return list(ex.map(fetch_source, sources))
+
+
+def parse_source_nodes(text):
+    """返回 (kind, items, failed)。items 为 (fp_or_None, node)，fp 只对订阅节点有效。
+
+    ingest 与「清理无效源」共用这一套解析口径，避免两处判断漂移。
+    """
+    if detect_subscription(text):
+        try:
+            parsed, _skipped = parse_subscription(text)
+        except Exception:
+            return "sub", [], True
+        items = []
+        for item in parsed:
+            if not isinstance(item, dict) or not item.get("server") or not item.get("port"):
+                continue
+            try:
+                fp = node_fingerprint(item)
+            except Exception:
+                continue
+            items.append((fp, item))
+        return "sub", items, False
+    items = []
+    for line in (text or "").splitlines():
+        item = parse_line(line)
+        if item:
+            items.append((None, item))
+    return "list", items, False
+
+
 def run_pipeline(conn, reason="manual", stop_event=None):
     started = int(time.time() * 1000)
     cur = conn.execute(
@@ -1344,36 +1389,33 @@ def run_pipeline(conn, reason="manual", stop_event=None):
         sources = [dict(r) for r in conn.execute(
             "SELECT id, url FROM sources WHERE enabled = 1 ORDER BY id")]
 
-        def fetch(source):
-            try:
-                req = urllib.request.Request(source["url"], headers={"User-Agent": "proxypool/2.0"})
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    return source, resp.read().decode("utf-8", "replace")
-            except Exception:
-                return source, ""
-
-        fetched = []
-        if sources:
-            with ThreadPoolExecutor(max_workers=min(8, len(sources))) as ex:
-                fetched = list(ex.map(fetch, sources))
+        fetched = fetch_sources(sources)
         ensure_active()
 
         now = int(time.time() * 1000)
         unique = {}
-        sub_texts = []
-        for source, text in fetched:
-            is_sub = detect_subscription(text)
-            conn.execute("UPDATE sources SET kind=? WHERE id=?", ("sub" if is_sub else "list", source["id"]))
-            if is_sub:
-                sub_texts.append((source["id"], text))
+        sub_items = []
+        node_counts = {}
+        failed_sids = set()
+        for source, text, ok in fetched:
+            sid = source["id"]
+            if not ok:
+                failed_sids.add(sid)
                 continue
-            for line in text.splitlines():
-                item = parse_line(line)
-                if item:
-                    # 带上来源 id：普通 txt 代理池也要能归因到源，供「7 天无存活」淘汰使用
-                    unique[(item["proto"], item["host"], item["port"], item["username"])] = (
-                        item, source["id"]
-                    )
+            kind, items, parse_failed = parse_source_nodes(text)
+            if parse_failed:
+                failed_sids.add(sid)
+                continue
+            node_counts[sid] = len(items)
+            conn.execute("UPDATE sources SET kind=? WHERE id=?", (kind, sid))
+            if kind == "sub":
+                sub_items.extend((sid, fp, item) for fp, item in items)
+                continue
+            for _fp, item in items:
+                # 带上来源 id：普通 txt 代理池也要能归因到源，供「7 天无存活」淘汰使用
+                unique[(item["proto"], item["host"], item["port"], item["username"])] = (
+                    item, sid
+                )
         conn.commit()
         ensure_active()
         if unique:
@@ -1391,21 +1433,9 @@ def run_pipeline(conn, reason="manual", stop_event=None):
 
         # --- 订阅源：全类型节点解析入库
         seen = {}
-        for source_id, text in sub_texts:
-            try:
-                parsed, _skipped = parse_subscription(text)
-            except Exception as exc:
-                sys.stderr.write("[sub] 解析失败：%s\n" % exc)
-                continue
-            for item in parsed:
-                if not isinstance(item, dict) or not item.get("server") or not item.get("port"):
-                    continue
-                try:
-                    fp = node_fingerprint(item)
-                except Exception:
-                    continue
-                if fp not in seen:
-                    seen[fp] = (source_id, item)
+        for source_id, fp, item in sub_items:
+            if fp not in seen:
+                seen[fp] = (source_id, item)
         if seen:
             conn.executemany(
                 "INSERT INTO nodes (fp, proto, server, port, secret, params, name_hint, source_id, first_seen, last_seen)"
@@ -1418,6 +1448,12 @@ def run_pipeline(conn, reason="manual", stop_event=None):
                  for fp, (sid, n) in seen.items()],
             )
             conn.commit()
+        ensure_active()
+        # 零节点自动源：连续 2 轮没解析出任何节点就彻底删掉，别占着库
+        try:
+            purge_zero_node_sources(conn, node_counts, failed_sids)
+        except Exception as exc:
+            sys.stderr.write("[purge] 零节点源清理失败：%s\n" % exc)
         ensure_active()
 
         node_items = []
@@ -1669,6 +1705,8 @@ def cleanup_all(conn, allow_vacuum=True):
 
         # 登录失败记录：按分钟桶保留 24 小时
         conn.execute("DELETE FROM login_attempts WHERE bucket < ?", (int(time.time() // 60) - 1440,))
+        # 搜集日志：UI 只看最新一条，30 天之前的历史没有保留价值
+        conn.execute("DELETE FROM discover_log WHERE started_at < ?", (cutoff_30d,))
         conn.commit()
 
         # VACUUM 每周一次；活跃 run 期间（RUN_LOCK 被占）一律跳过
@@ -1789,6 +1827,7 @@ def start_run_async(conn, reason="manual"):
 
 # ---------------------------------------------------------------- GitHub 自动搜集
 DISCOVER_LOCK = threading.Lock()
+CLEANUP_LOCK = threading.Lock()
 DISCOVER_PER_PAGE = 20
 DISCOVER_MAX_REPOS = 30
 # 搜索走 api.github.com 计入匿名 10 次/分钟，7 秒间隔时任意 60s 窗口最多 9 次，留 1 次余量
@@ -1797,24 +1836,38 @@ DISCOVER_SEARCH_SLEEP = 7.0
 DISCOVER_README_SLEEP = 1.5
 # 抓 http(s) URL：中文/README 里常见用反引号、尖括号、中文标点包住，这里一起截断
 _URL_RE = re.compile(r"https?://[^\s<>\"'`，。；、）)\]}]+")
-# package.json 这类依赖清单虽然带 .json，但不是订阅，直接排除
+# 抓链接时先把明显不是订阅的站点/文件挡掉：文档站、API 说明、游戏官网、订阅管理 SaaS 等
+# 都是 GitHub README 里最常混进来的噪声，集中在这里列，不散落到后面的判断里
 _BAD_URL_RE = re.compile(
     r"(github\.com|shields\.io|badge|travis-ci|codecov|readthedocs|gitbook"
     r"|node_modules/|\.github/|/(package|tsconfig|manifest|composer)\.json(\?|$)"
-    r"|\.(png|jpe?g|gif|svg|webp)(\?|$))",
+    r"|\.(png|jpe?g|gif|svg|webp)(\?|$)"
+    r"|/(?:llms|openapi|swagger)\.(?:txt|json|ya?ml)(\?|$)"
+    r"|/submissions?(?:[/?]|$)|/subscriptions?(?:[/?]|$)"
+    r"|/(?:docs?|specs?|api-docs|swagger-ui)(?:[/?]|$)"
+    r"|clashofclans|clashroyale|substack|submanager|subrouter|subthaedit"
+    r"|apps\.apple\.com|zoho\.com|haproxy|nps\.gov|filezilla-project|appsecco"
+    r"|whatthecommit|architecture\.txt|filexfer-\d+\.txt)",
     re.I,
 )
+# 关键词只作强提示行的兜底，必须带词边界；裸 sub/proxy/free/pool 会命中 substack / haproxy 之类
 _HINT_RE = re.compile(
-    r"(sub|subscribe|subscription|clash|clash[-_]?meta|v2ray|vless|vmess|ssr?|trojan|proxy|pool|free"
-    r"|订阅|节点|代理|机场|分享链接"
-    r"|sing[- ]?box|shadowrocket|stash|hysteria2?|tuic|anytls|ss2022|snell"
-    r"|all\.txt|data\.txt)",
+    r"(\b(?:subscribe|subscription|clash(?:-meta)?|v2ray|vless|vmess|ss2022|ssr?|trojan"
+    r"|sing[- ]?box|shadowrocket|stash|hysteria2?|tuic|anytls|snell|singbox"
+    r"|proxy|pool|free|config)\b"
+    r"|订阅|节点|代理|机场|分享链接|all\.txt|data\.txt)",
     re.I,
 )
 # 只识别 http(s) 链接——裸分享链接（hysteria2:// 等）不能当源去拉取
+# 形态判断只认 URL 本身：.txt/.json/.yaml 单独出现（llms.txt / openapi.json）不再算订阅
 _SHAPE_RE = re.compile(
-    r"(\.txt(\?|$)|/sub|sub\?|subscribe|clash|v2ray|vmess|\.ya?ml(\?|$)"
-    r"|\.json(\?|$)|/api/v1/profile)",
+    r"((?:^|[/ .-])sub\."
+    r"|/(?:sub|subscribe|subscription|clash|v2ray|vmess|vless|trojan|ss2022|ssr?|ss"
+    r"|sing-box|shadowrocket|stash|hysteria2?|tuic|anytls|snell)(?:[/?#]|$)"
+    r"|/api/v1/profile(?:[/?#]|$)"
+    r"|/(?:all|data|nodes?|proxies?|proxy)[-_.]?\w*\.(?:txt|ya?ml|json|conf)(?:\?|$)"
+    r"|/[^/?]*?(?:sub|clash|v2ray|vmess|vless|trojan|hysteria|tuic|ss|node|proxy)"
+    r"[^/?]*\.(?:txt|ya?ml|json|conf)(?:\?|$))",
     re.I,
 )
 _STRONG_LINE_RE = re.compile(
@@ -1825,20 +1878,22 @@ _STRONG_LINE_RE = re.compile(
 )
 
 
-
 def extract_links(text):
-    """从 README 文本里提取像订阅 / 代理池的链接。只做文本规则，不探活。"""
+    """从 README 文本里提取像订阅 / 代理池的链接。只做文本规则，不探活。
+
+    先挡显式噪声，再看 URL 自身形态；形态不足时只认「订阅地址：...」这类强提示行，
+    避免整行出现一个「订阅」就把旁边的 llms.txt / openapi.yaml 一起收进来。
+    """
     out = []
     for line in (text or "").splitlines():
         for u in _URL_RE.findall(line):
             u = u.strip().rstrip(".,;:!?)]}>")
             if not u.startswith(("http://", "https://")) or _BAD_URL_RE.search(u):
                 continue
-            if not (_HINT_RE.search(u) or _HINT_RE.search(line)):
-                continue
-            if not (_SHAPE_RE.search(u) or _STRONG_LINE_RE.search(line)):
-                continue
-            out.append(u)
+            if _SHAPE_RE.search(u):
+                out.append(u)
+            elif _STRONG_LINE_RE.search(line) and _HINT_RE.search(line):
+                out.append(u)
     return list(dict.fromkeys(out))
 
 
@@ -1865,16 +1920,21 @@ def _discover_http(url, timeout=15):
 def discover_once(conn):
     """匿名搜索 GitHub 仓库，读 README 提取候选链接。返回 (links, status, note)。"""
     repos, note, status = [], [], "ok"
+    note.append("仅搜近 3 天有 push 的仓库")
     queries = discover_queries(conn)
     # 搜索慢（避开匿名限流），README 快（不吃配额）；两段时间预算分开，互不挤占
     started = time.time()
     search_deadline = started + len(queries) * DISCOVER_SEARCH_SLEEP + 60
+    # 只收近 3 天还有 push 的仓库：老仓库 README 里的订阅链接基本已经失效
+    since = (datetime.now(timezone.utc).date() - timedelta(days=3)).isoformat()
     for q in queries:
         if time.time() > search_deadline:
             status = "timeout"
             break
+        # 用户自定义关键词若已带 pushed: 就尊重原写法，否则统一加上时间限制
+        search_q = q if "pushed:" in q else "%s pushed:>=%s" % (q, since)
         api = ("https://api.github.com/search/repositories?q=%s&sort=stars&order=desc&per_page=%d"
-               % (urllib.parse.quote(q), DISCOVER_PER_PAGE))
+               % (urllib.parse.quote(search_q), DISCOVER_PER_PAGE))
         try:
             raw, headers = _discover_http(api, timeout=10)
             if headers.get("X-RateLimit-Remaining") == "0":
@@ -1969,6 +2029,90 @@ def start_discover_async(conn):
             discover_pipeline(conn)
         finally:
             DISCOVER_LOCK.release()
+
+    threading.Thread(target=worker, daemon=True).start()
+    return True
+
+
+def purge_zero_node_sources(conn, node_counts, failed_sids, immediate=False):
+    """连续 2 轮解析不出节点的自动源直接删掉，不只是停用。
+
+    只动 origin='discover'：手动添加的源由用户自己掌控。拉取失败和解析异常不算
+    「零节点」，避免网络抖动把好源误删。库表之间没有外键级联，节点/代理必须显式删。
+    """
+    rows = conn.execute(
+        "SELECT id, url FROM sources WHERE origin='discover' AND status='active'"
+    ).fetchall()
+    now = int(time.time() * 1000)
+    removed = []
+    for row in rows:
+        sid = row["id"]
+        if sid in failed_sids:
+            continue
+        key = "zero_streak:%d" % sid
+        if node_counts.get(sid, 0) > 0:
+            if get_setting(conn, key, "0") != "0":
+                set_setting(conn, key, "0")
+            continue
+        try:
+            streak = int(get_setting(conn, key, "0"))
+        except (TypeError, ValueError):
+            streak = 0
+        streak += 1
+        if not immediate and streak < 2:
+            set_setting(conn, key, str(streak))
+            continue
+        conn.execute(
+            "INSERT OR IGNORE INTO source_blacklist (url, created_at, reason) VALUES (?,?,?)",
+            (row["url"], now, "连续 2 次解析无有效节点"),
+        )
+        conn.execute("DELETE FROM nodes WHERE source_id=?", (sid,))
+        conn.execute("DELETE FROM proxies WHERE source_id=?", (sid,))
+        conn.execute("DELETE FROM sources WHERE id=?", (sid,))
+        conn.execute("DELETE FROM settings WHERE k=?", (key,))
+        removed.append(row["url"])
+    if removed:
+        conn.execute(
+            "INSERT INTO discover_log (started_at, finished_at, pruned, status, note) "
+            "VALUES (?,?,?, 'ok', ?)",
+            (now, now, len(removed), "删除 %d 个零节点自动源" % len(removed)),
+        )
+    conn.commit()
+    return len(removed)
+
+
+def cleanup_invalid_sources(conn):
+    """「清理无效源」按钮：现拉一遍自动源，0 节点的立刻删，结果写 settings 供 UI 展示。"""
+    if not CLEANUP_LOCK.acquire(blocking=False):
+        return False
+
+    def worker():
+        try:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT id, url FROM sources WHERE origin='discover' AND enabled=1 ORDER BY id")]
+            counts, failed = {}, set()
+            for source, text, ok in fetch_sources(rows):
+                sid = source["id"]
+                if not ok:
+                    failed.add(sid)
+                    continue
+                _kind, items, parse_failed = parse_source_nodes(text)
+                if parse_failed:
+                    failed.add(sid)
+                    continue
+                counts[sid] = len(items)
+            removed = purge_zero_node_sources(conn, counts, failed, immediate=True)
+            set_setting(conn, "last_cleanup_invalid", json.dumps({
+                "checked": len(rows), "removed": removed, "at": int(time.time() * 1000),
+            }, ensure_ascii=False))
+        except Exception as exc:
+            sys.stderr.write("[cleanup-invalid] 清理失败：%s\n" % exc)
+            set_setting(conn, "last_cleanup_invalid", json.dumps({
+                "checked": 0, "removed": 0, "error": str(exc)[:200],
+                "at": int(time.time() * 1000),
+            }, ensure_ascii=False))
+        finally:
+            CLEANUP_LOCK.release()
 
     threading.Thread(target=worker, daemon=True).start()
     return True
@@ -2278,6 +2422,9 @@ class Handler(BaseHTTPRequestHandler):
                     "prunedCount": self.conn.execute(
                         "SELECT COUNT(*) c FROM sources WHERE origin='discover' AND status='pruned'"
                     ).fetchone()["c"],
+                    "lastCleanupInvalid": json.loads(
+                        get_setting(self.conn, "last_cleanup_invalid", "null")
+                    ),
                     "summary": summary,
                     "now": int(time.time() * 1000),
                 }
@@ -2293,39 +2440,71 @@ class Handler(BaseHTTPRequestHandler):
             search = qs.get("q", [""])[0].strip()
             alive_only = qs.get("alive", ["1"])[0] != "0"
 
-            where = ["r.run_id = ?"]
-            params = [rid]
+            # 普通代理写 run_results/proxies，订阅节点写 node_results/nodes；列表要混显，这里合并
+            base = (
+                "FROM ("
+                "SELECT p.proto, p.host, p.port, p.username, p.password, r.alive, r.latency_ms, r.exit_ip, "
+                "'proxy' AS kind, '' AS secret, '{}' AS params, '' AS name_hint "
+                "FROM run_results r JOIN proxies p ON p.id=r.proxy_id WHERE r.run_id=? "
+                "UNION ALL "
+                "SELECT n.proto, n.server AS host, n.port, '' AS username, '' AS password, "
+                "r.alive, r.latency_ms, r.exit_ip, 'node' AS kind, n.secret, n.params, n.name_hint "
+                "FROM node_results r JOIN nodes n ON n.id=r.node_id WHERE r.run_id=? "
+                ") x LEFT JOIN ip_geo g ON g.ip=x.exit_ip "
+            )
+            cols = (
+                "x.proto, x.host, x.port, x.username, x.password, x.alive, x.latency_ms, x.exit_ip, "
+                "x.kind, x.secret, x.params, x.name_hint, "
+                "COALESCE(g.country_code,'UNKNOWN') AS country_code, COALESCE(g.country,'未知') AS country, "
+                "COALESCE(g.region,'') AS region, COALESCE(g.city,'') AS city, COALESCE(g.isp,'') AS isp "
+            )
+            where, params = [], [rid, rid]
             if alive_only:
-                where.append("r.alive = 1")
+                where.append("alive = 1")
             if country:
-                where.append("COALESCE(g.country_code,'UNKNOWN') = ?")
+                where.append("COALESCE(country_code,'UNKNOWN') = ?")
                 params.append(country)
             if region:
-                where.append("COALESCE(g.region,'') = ?")
+                where.append("COALESCE(region,'') = ?")
                 params.append(region)
             if proto:
-                where.append("p.proto = ?")
+                where.append("proto = ?")
                 params.append(proto)
             if search:
-                where.append("(p.host LIKE ? OR CAST(p.port AS TEXT) LIKE ?)")
+                where.append("(host LIKE ? OR CAST(port AS TEXT) LIKE ?)")
                 params.extend(["%" + search + "%", "%" + search + "%"])
-            clause = " AND ".join(where)
+            clause = " AND ".join(where) if where else "1=1"
+            merged = "SELECT DISTINCT " + cols + " " + base
             total = self.conn.execute(
-                "SELECT COUNT(*) c FROM run_results r JOIN proxies p ON p.id=r.proxy_id "
-                "LEFT JOIN ip_geo g ON g.ip=r.exit_ip WHERE " + clause,
-                params,
+                "SELECT COUNT(*) c FROM (" + merged + ") WHERE " + clause, params
             ).fetchone()["c"]
             rows = [
                 dict(r)
                 for r in self.conn.execute(
-                    "SELECT p.proto, p.host, p.port, p.username, p.password, r.alive, r.latency_ms, r.exit_ip, "
-                    "COALESCE(g.country_code,'UNKNOWN') AS country_code, COALESCE(g.country,'未知') AS country, "
-                    "COALESCE(g.region,'') AS region, COALESCE(g.city,'') AS city, COALESCE(g.isp,'') AS isp "
-                    "FROM run_results r JOIN proxies p ON p.id=r.proxy_id LEFT JOIN ip_geo g ON g.ip=r.exit_ip "
-                    "WHERE " + clause + " ORDER BY r.alive DESC, r.latency_ms ASC LIMIT ? OFFSET ?",
+                    merged + " WHERE " + clause + " ORDER BY alive DESC, latency_ms ASC LIMIT ? OFFSET ?",
                     params + [size, (page - 1) * size],
                 )
             ]
+            # 复制串一律复用订阅导出的同一份构造，客户端拿到就能直接导入
+            for r in rows:
+                if r["kind"] == "node":
+                    try:
+                        p = json.loads(r["params"] or "{}")
+                    except (TypeError, ValueError):
+                        p = {}
+                    node = {"proto": r["proto"], "server": r["host"], "port": r["port"],
+                            "secret": r["secret"] or "", "params": p,
+                            "name_hint": r["name_hint"] or ""}
+                else:
+                    node = {"proto": r["proto"], "server": r["host"], "port": r["port"],
+                            "secret": r["password"] or "",
+                            "params": {"username": r["username"] or "", "password": r["password"] or ""},
+                            "name_hint": ""}
+                lines = render_txt_lines([node], basic_only=False)
+                r["share"] = lines[0] if lines else "%s://%s:%d" % (
+                    r["proto"], r["host"], int(r["port"] or 0))
+                for k in ("kind", "secret", "params"):
+                    r.pop(k, None)
             return self._json({"rows": rows, "total": total, "page": page, "size": size, "runId": rid})
 
         if path == "/api/regions":
@@ -2404,6 +2583,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/discover-now":
             ok = start_discover_async(self.conn)
             return self._json({"ok": ok, "message": "已开始搜集" if ok else "正在搜集，请稍候"})
+
+        if path == "/api/cleanup-invalid":
+            ok = cleanup_invalid_sources(self.conn)
+            return self._json({"ok": ok, "message": "已开始清理" if ok else "正在清理，请稍候"})
 
         if path == "/api/ai-test":
             body = self._body()

@@ -45,7 +45,7 @@ a:hover{text-decoration:underline}
     <div><span class="k">账号</span><b>admin</b></div>
     <div><span class="k">密码</span><b>admin123</b>（建议登录后立刻改）</div>
     <div><span class="k">仓库</span><a href="https://github.com/w243420707/cf-proxy-radar">cf-proxy-radar</a></div>
-    <div><span class="k">本次验证</span><b>v2.3.4 · 内核阶段不再卡死</b></div>
+    <div><span class="k">本次验证</span><b>v2.5.0 · 订阅搜集质量 + 节点混显</b></div>
   </div>
 
   <div class="step">
@@ -149,6 +149,42 @@ a:hover{text-decoration:underline}
       <div class="exp">检测中每次返回的内容、行数、<code>X-Run-Id</code>、<code>X-Snapshot-At</code> 都不变；本轮跑完后才一次性换成新内容，<code>X-Run-Id</code> 才变化。</div>
       <p>检测中点「停止」，或故意让一轮失败，再刷新订阅。</p>
       <div class="exp">仍返回上一轮快照，不会空、不会半截；只有跑完的一轮才会发布。若某一轮所有代理都不通，跑完后订阅按实测变空。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">12</div>
+    <div>
+      <h3>自动搜集不再抓垃圾链接</h3>
+      <p>设置 → 代理源 → 自动搜集，点「立即搜集一次」，等后台跑完（摘要里的「上次找到」会更新）。</p>
+      <div class="exp">自动源列表里不再出现 <code>llms.txt</code>、<code>openapi.yaml/json</code>、<code>clashofclans.com</code>、<code>substack.com</code>、<code>submanager.app</code>、<code>zoho.com/subscriptions</code> 这类链接；只保留 URL 本身像订阅地址的。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">13</div>
+    <div>
+      <h3>只搜近 3 天有更新的仓库</h3>
+      <p>搜一次后看自动搜集摘要里的 note。</p>
+      <div class="exp">note 含「仅搜近 3 天有 push 的仓库」；自定义关键词保存后再搜，也会被加上同一个时间限制，不会被老仓库淹没。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">14</div>
+    <div>
+      <h3>一键清掉没节点的自动源</h3>
+      <p>设置 → 代理源 → 自动搜集，点「清理无效源」，等几秒看摘要。</p>
+      <div class="exp">摘要出现「上次清理：… 检查 N 个 / 删除 M 个」；被删的自动源从列表消失并进黑名单，明天不会被重新搜回来；手动添加的源一个都不动。再跑一轮检测，连续 2 轮 0 节点的自动源也会自动被删。</div>
+    </div>
+  </div>
+
+  <div class="step">
+    <div class="n">15</div>
+    <div>
+      <h3>可用代理列表出现订阅节点</h3>
+      <p>「可用代理」页看底部表格，并用协议下拉选 <code>VMESS</code> / <code>SS</code> 等。</p>
+      <div class="exp">表格里同时有 HTTP/SOCKS 和 vmess/vless/ss/trojan 等节点，节点行显示节点名（悬停看 server:port）；点「复制」拿到的是 <code>vmess://</code> / <code>ss://</code> 这类可直接导入客户端的分享链接，不是 <code>vmess://host:port</code> 这种无效串。</div>
     </div>
   </div>
 

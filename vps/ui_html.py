@@ -119,6 +119,7 @@ tr:hover td{background:var(--surface-2)}
 .badge.https{color:#7c6cf0;border-color:#3a3168}
 .badge.socks4{color:#e0a34a;border-color:#5c4520}
 .badge.socks5{color:#4fb477;border-color:#255039}
+.badge.vmess,.badge.vless,.badge.trojan,.badge.ss,.badge.ssr,.badge.hysteria,.badge.hysteria2,.badge.tuic,.badge.anytls,.badge.snell{color:#c792ea;border-color:#4b3a5c}
 .lat{font-family:var(--mono);font-size:12px}
 .lat.g{color:var(--ok)}.lat.y{color:var(--warn)}.lat.r{color:var(--bad)}
 .place{max-width:262px;overflow:hidden;text-overflow:ellipsis}
@@ -213,7 +214,7 @@ APP_BODY = r"""
 
     <section class="view hide" id="view-proxies">
       <h1>可用代理 <span class="n" id="tblCount" style="font-size:13px;color:var(--muted);font-weight:400"></span></h1>
-      <p class="sub">只显示最近一轮检测通过的代理，按延迟升序。</p>
+      <p class="sub">最近一轮检测通过的节点，含普通代理与订阅节点（V2ray / Clash 等），按延迟升序。</p>
       <div class="toolbar">
         <input type="search" id="q" name="ppr_search_box" autocomplete="new-password" spellcheck="false" placeholder="搜索 IP 或端口" data-lpignore="true" data-form-type="other">
         <select id="proto">
@@ -222,6 +223,16 @@ APP_BODY = r"""
           <option value="https">HTTPS</option>
           <option value="socks4">SOCKS4</option>
           <option value="socks5">SOCKS5</option>
+          <option value="vmess">VMESS</option>
+          <option value="vless">VLESS</option>
+          <option value="trojan">TROJAN</option>
+          <option value="ss">SS</option>
+          <option value="ssr">SSR</option>
+          <option value="hysteria">HYSTERIA</option>
+          <option value="hysteria2">HYSTERIA2</option>
+          <option value="tuic">TUIC</option>
+          <option value="anytls">ANYTLS</option>
+          <option value="snell">SNELL</option>
         </select>
         <select id="country" style="min-width:150px"><option value="">全部地区</option></select>
         <select id="region" class="hide" style="min-width:132px"><option value="">全部省份</option></select>
@@ -267,9 +278,10 @@ APP_BODY = r"""
         <div class="sub-head" style="margin-top:22px;padding-top:16px;border-top:1px solid var(--border)">
           <h2>自动搜集</h2>
           <span class="muted" id="discoverSummary" style="font-size:12px">加载中…</span>
+          <button id="cleanupInvalid">清理无效源</button>
           <button id="discoverNow" style="margin-left:auto">立即搜集一次</button>
         </div>
-        <div class="muted" style="font-size:12px;margin-top:4px">每天按设定时刻从 GitHub 搜集订阅 / 代理池链接，自动启用并参与检测；连续多天没出可用节点的源会自动淘汰。</div>
+        <div class="muted" style="font-size:12px;margin-top:4px">每天按设定时刻从 GitHub 搜集，只看近 3 天有 push 的仓库；连续 2 次解析不到节点的自动源会直接删除并拉黑，手动添加的源不受影响。</div>
         <div id="discoverList" style="margin-top:10px"></div>
 
         <div class="sub-head" style="margin-top:20px;padding-top:14px;border-top:1px solid var(--border)">
@@ -292,7 +304,7 @@ APP_BODY = r"""
           <button id="saveDiscoverQueries" style="align-self:flex-start">保存</button>
           <button id="resetDiscoverQueries" style="align-self:flex-start">恢复默认</button>
         </div>
-        <div class="muted" style="font-size:12px;margin-top:4px">一行一个关键词，默认 15 组；组数越多每轮越久（每组间隔 7 秒，建议不超过 20 组，上限 30 组）。带上 in:name,description,readme,topics 命中更稳；# 开头是注释，重复行自动去掉；留空 = 恢复默认。</div>
+        <div class="muted" style="font-size:12px;margin-top:4px">一行一个关键词，默认 15 组；组数越多每轮越久（每组间隔 7 秒，建议不超过 20 组，上限 30 组）。搜索自动限定近 3 天有 push 的仓库；带上 in:name,description,readme,topics 命中更稳；# 开头是注释，重复行自动去掉；留空 = 恢复默认。</div>
         <div class="row" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border)">
           <span class="lab">AI 翻译</span>
           <input id="aiBaseUrl" name="ppr_ai_base" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" placeholder="https://api.example.com/v1" style="flex:1;min-width:220px">
@@ -484,7 +496,11 @@ function loadState(){
       (last?('上次找到 '+(last.found||0)+' 条 / 新增 '+(last.added||0)+' 条'+
              (last.pruned?(' / 淘汰 '+last.pruned+' 条'):'')+
              (last.status!=='ok'?('（'+last.status+'）'):'')):'还没搜集过')+
-      ' · 已淘汰 '+(d.prunedCount||0)+' 条';
+      ' · 已淘汰 '+(d.prunedCount||0)+' 条'+
+      (d.lastCleanupInvalid?(d.lastCleanupInvalid.error?
+        (' · 上次清理失败：'+d.lastCleanupInvalid.error):
+        (' · 上次清理：'+fmt(d.lastCleanupInvalid.at)+' 检查 '+
+         (d.lastCleanupInvalid.checked||0)+' 个 / 删除 '+(d.lastCleanupInvalid.removed||0)+' 个')):'');
     var a=d.active;
     var wasActive=!!S.active;
     S.active=a||null;
@@ -600,14 +616,15 @@ function loadProxies(){
       var tr=document.createElement('tr');
       var lat=r.latency_ms||0;
       var cls=lat<800?'g':lat<2000?'y':'r';
-      var auth=r.username?r.username+':'+r.password+'@':'';
       var addr=r.host+':'+r.port;
+      var label=r.name_hint||addr;
+      var title=r.name_hint?(r.name_hint+' · '+addr):addr;
       tr.innerHTML='<td><span class="badge '+r.proto+'">'+r.proto.toUpperCase()+'</span></td>'
-        +'<td class="mono">'+esc(addr)+'</td>'
+        +'<td class="mono" title="'+esc(title)+'">'+esc(label)+'</td>'
         +'<td class="place" title="'+esc(placeTip(r))+'">'+esc(placeOf(r))+'</td>'
         +'<td class="lat '+cls+'">'+lat+' ms</td>'
         +'<td class="mono muted">'+esc(r.exit_ip||'—')+'</td>'
-        +'<td><button class="ghost" data-copy="'+esc(r.proto+'://'+auth+addr)+'">复制</button></td>';
+        +'<td><button class="ghost" data-copy="'+esc(r.share||addr)+'">复制</button></td>';
       tb.appendChild(tr);
     });
     var pages=Math.max(1,Math.ceil(S.total/S.size));
@@ -816,6 +833,21 @@ el('discoverNow').onclick=function(){
   api('/api/discover-now',{method:'POST'}).then(function(d){
     toast((d.message||'已开始搜集')+'，后台约需 3–6 分钟，可稍后刷新');
     setTimeout(function(){btn.disabled=false;loadDiscovered();loadPruned();loadState();},8000);
+  }).catch(function(){btn.disabled=false;toast('触发失败');});
+};
+el('cleanupInvalid').onclick=function(){
+  var btn=el('cleanupInvalid');btn.disabled=true;
+  api('/api/cleanup-invalid',{method:'POST'}).then(function(d){
+    if(!d.ok){btn.disabled=false;toast(d.message||'正在清理，请稍候');return;}
+    toast('已开始检查自动源');
+    var n=0;
+    function tick(){
+      loadState().then(function(){
+        if(++n<15)setTimeout(tick,2000);
+        else{btn.disabled=false;loadDiscovered();loadPruned();}
+      }).catch(function(){btn.disabled=false;});
+    }
+    setTimeout(tick,2000);
   }).catch(function(){btn.disabled=false;toast('触发失败');});
 };
 el('savePw').onclick=function(){

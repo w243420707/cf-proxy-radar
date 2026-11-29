@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -66,6 +67,52 @@ class TestExtract(unittest.TestCase):
         ])
         self.assertEqual(P.extract_links(text), [])
 
+    def test_screenshot_noise_skipped(self):
+        """用户截图里那 20 条，一条都不该被当成订阅链接。"""
+        noise = [
+            "https://inboxesin.com/llms.txt",
+            "https://tools.yukai.uk/llms.txt",
+            "https://developer.clashofclans.com",
+            "https://developer.clashroyale.com",
+            "https://www.nps.gov/subjects/developer/",
+            "https://aidevboard.com/openapi.yaml",
+            "http://whatthecommit.com/index.txt",
+            "http://hormuz.data-tracking.net/llms.txt",
+            "http://www.haproxy.org/download/1.2/doc/architecture.txt",
+            "https://leetcode.com/problems/insert-into-a-binary-search-tree/submissions/987660183/",
+            "https://microsaas-agent-api.vercel.app/openapi.json",
+            "https://appsecco.com/books/subdomain-enumeration/",
+            "https://filezilla-project.org/specs/draft-ietf-secsh-filexfer-02.txt",
+            "https://subrouter.ai/register?aff=13ri",
+            "https://zoho.com/subscriptions",
+            "https://chat.gravex.app/en/llms.txt",
+            "https://substack.com",
+            "https://subthaedit.net/",
+            "https://submanager.app",
+            "https://apps.apple.com/app/submanager-subscription-list/id1632853914?platform=mac",
+        ]
+        self.assertEqual(P.extract_links("\n".join(noise)), [])
+
+    def test_strong_line_cannot_rescue_doc_artifact(self):
+        text = "\n".join([
+            "订阅地址 https://microsaas-agent-api.vercel.app/openapi.json",
+            "免费订阅：https://inboxesin.com/llms.txt",
+        ])
+        self.assertEqual(P.extract_links(text), [])
+
+    def test_strong_line_keeps_bare_subscription_url(self):
+        links = P.extract_links("订阅地址：https://example.com/abcd1234")
+        self.assertEqual(links, ["https://example.com/abcd1234"])
+
+    def test_sub_path_shapes_hit(self):
+        text = "\n".join([
+            "https://example.com/sub/abcd1234",
+            "https://example.com/subscribe?token=abc",
+            "https://example.com/clash/config.yaml",
+            "https://example.com/all.txt",
+        ])
+        self.assertEqual(len(P.extract_links(text)), 4)
+
 
 class TestDiscoverOnce(unittest.TestCase):
     def setUp(self):
@@ -113,6 +160,149 @@ class TestDiscoverOnce(unittest.TestCase):
         self.assertEqual(sleeps[0], P.DISCOVER_SEARCH_SLEEP)
         self.assertEqual(sleeps[-1], P.DISCOVER_README_SLEEP)
         self.assertTrue(all(s in (P.DISCOVER_SEARCH_SLEEP, P.DISCOVER_README_SLEEP) for s in sleeps))
+
+    def test_pushed_within_three_days(self):
+        calls = []
+
+        def fake_http(url, timeout=None):
+            calls.append(url)
+            if "api.github.com" in url:
+                return (b'{"items": []}', {})
+            return ("订阅地址：https://sub.example.com/a.yaml".encode("utf-8"), {})
+
+        with mock.patch.object(P, "_discover_http", side_effect=fake_http), \
+             mock.patch.object(P.time, "sleep", return_value=None):
+            P.discover_once(self.conn)
+
+        searches = [u for u in calls if "api.github.com" in u]
+        self.assertEqual(len(searches), 3)
+        want = (P.datetime.now(P.timezone.utc).date() - P.timedelta(days=3)).isoformat()
+        all_q = " ".join(P.urllib.parse.unquote(u) for u in searches)
+        for word in ("q1", "q2", "q3"):
+            self.assertIn(word, all_q)  # 自定义关键词保留
+        self.assertIn("pushed:>=%s" % want, all_q)
+
+
+class TestZeroNodePurge(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.mkdtemp(prefix="ppr-purge-")
+        self.conn = P.db_connect(os.path.join(tmp, "t.db"))
+        P.init_db(self.conn)
+        now = int(time.time() * 1000)
+        for url, origin in (("https://auto.example.com/sub", "discover"),
+                            ("https://manual.example.com/sub", "manual")):
+            self.conn.execute(
+                "INSERT INTO sources (url, enabled, created_at, origin, discovered_at, status) "
+                "VALUES (?,1,?,?,?,'active')", (url, now, origin, now))
+        self.conn.commit()
+        self.auto = 1
+        self.manual = 2
+        self.conn.execute(
+            "INSERT INTO nodes (fp, proto, server, port, secret, params, name_hint, source_id, first_seen, last_seen) "
+            "VALUES ('fp1','ss','1.2.3.4',80,'x','{}','n',?,?,?)", (self.auto, now, now))
+        self.conn.execute(
+            "INSERT INTO proxies (proto, host, port, username, password, first_seen, last_seen, source_id) "
+            "VALUES ('http','1.2.3.4',80,'','',?,?,?)", (now, now, self.auto))
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+
+    def sources(self):
+        return {r["id"] for r in self.conn.execute("SELECT id FROM sources")}
+
+    def test_one_round_only_marks(self):
+        P.purge_zero_node_sources(self.conn, {self.auto: 0}, set())
+        self.assertEqual(self.sources(), {self.auto, self.manual})
+        self.assertEqual(P.get_setting(self.conn, "zero_streak:%d" % self.auto), "1")
+
+    def test_two_rounds_delete_and_cascade(self):
+        P.purge_zero_node_sources(self.conn, {self.auto: 0}, set())
+        P.purge_zero_node_sources(self.conn, {self.auto: 0}, set())
+        self.assertEqual(self.sources(), {self.manual})
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) c FROM nodes").fetchone()["c"], 0)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) c FROM proxies").fetchone()["c"], 0)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) c FROM source_blacklist").fetchone()["c"], 1)
+        self.assertEqual(P.get_setting(self.conn, "zero_streak:%d" % self.auto, ""), "")
+
+    def test_failed_fetch_never_counts(self):
+        P.purge_zero_node_sources(self.conn, {}, {self.auto})
+        self.assertEqual(P.get_setting(self.conn, "zero_streak:%d" % self.auto, ""), "")
+        P.purge_zero_node_sources(self.conn, {self.manual: 0}, set())
+        self.assertEqual(self.sources(), {self.auto, self.manual})
+
+    def test_nodes_reset_streak(self):
+        P.purge_zero_node_sources(self.conn, {self.auto: 0}, set())
+        P.purge_zero_node_sources(self.conn, {self.auto: 1}, set())
+        self.assertEqual(P.get_setting(self.conn, "zero_streak:%d" % self.auto), "0")
+
+    def test_immediate_cleanup_button(self):
+        raw = ""
+        with mock.patch.object(P, "fetch_sources", return_value=[
+                ({"id": self.auto, "url": "https://auto.example.com/sub"}, "", True)]):
+            self.assertTrue(P.cleanup_invalid_sources(self.conn))
+            for _ in range(50):
+                raw = P.get_setting(self.conn, "last_cleanup_invalid", "")
+                if raw:
+                    break
+                time.sleep(0.02)
+        result = json.loads(raw)
+        self.assertEqual(result["checked"], 1)
+        self.assertEqual(result["removed"], 1)
+        self.assertEqual(self.sources(), {self.manual})
+
+
+class TestMergedProxyList(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.mkdtemp(prefix="ppr-rows-")
+        self.conn = P.db_connect(os.path.join(tmp, "t.db"))
+        P.init_db(self.conn)
+        now = int(time.time() * 1000)
+        self.conn.execute(
+            "INSERT INTO runs (started_at, phase, finished_at) VALUES (?, 'done', ?)", (now, now))
+        self.rid = self.conn.execute("SELECT MAX(id) id FROM runs").fetchone()["id"]
+        self.conn.execute(
+            "INSERT INTO proxies (proto, host, port, username, password, first_seen, last_seen) "
+            "VALUES ('http','1.1.1.1',80,'','',?,?)", (now, now))
+        pid = self.conn.execute("SELECT MAX(id) id FROM proxies").fetchone()["id"]
+        self.conn.execute(
+            "INSERT INTO run_results (run_id, proxy_id, alive, latency_ms, exit_ip) "
+            "VALUES (?,?,1,100,'8.8.8.8')", (self.rid, pid))
+        self.conn.execute(
+            "INSERT INTO nodes (fp, proto, server, port, secret, params, name_hint, source_id, first_seen, last_seen) "
+            "VALUES ('fp-ss','ss','2.2.2.2',443,'pwd','{\"method\":\"aes-256-gcm\"}','节点A',0,?,?)",
+            (now, now))
+        nid = self.conn.execute("SELECT MAX(id) id FROM nodes").fetchone()["id"]
+        self.conn.execute(
+            "INSERT INTO node_results (run_id, node_id, alive, latency_ms, exit_ip) "
+            "VALUES (?,?,1,50,'8.8.8.8')", (self.rid, nid))
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+
+    def rows(self, qs):
+        h = object.__new__(P.Handler)
+        h.conn = self.conn
+        with mock.patch.object(P.Handler, "_session", return_value=True), \
+             mock.patch.object(P.Handler, "_json", side_effect=lambda obj, code=200, headers=None: obj):
+            return h._api_get("/api/proxies", qs)
+
+    def test_all_protocols_in_one_table(self):
+        d = self.rows({})
+        self.assertEqual(d["total"], 2)
+        protos = {r["proto"] for r in d["rows"]}
+        self.assertEqual(protos, {"http", "ss"})
+        node = [r for r in d["rows"] if r["proto"] == "ss"][0]
+        self.assertTrue(node["share"].startswith("ss://"))
+        self.assertEqual(node["name_hint"], "节点A")
+        proxy = [r for r in d["rows"] if r["proto"] == "http"][0]
+        self.assertEqual(proxy["share"], "http://1.1.1.1:80")
+
+    def test_proto_filter_and_paging(self):
+        d = self.rows({"proto": ["ss"], "page": ["1"], "size": ["10"]})
+        self.assertEqual(d["total"], 1)
+        self.assertEqual(d["rows"][0]["proto"], "ss")
 
 
 class TestAiRetry(unittest.TestCase):

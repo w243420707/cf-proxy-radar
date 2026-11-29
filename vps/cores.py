@@ -414,35 +414,81 @@ def _tcp_probe_one(node, timeout):
 
 
 def tcp_precheck(nodes, timeout=DEF_PRECHECK_TIMEOUT, workers=DEF_PRECHECK_WORKERS,
-                 stop_event=None):
+                 stop_event=None, stats=None, progress=None, budget=None):
     """高并发 TCP 预筛，返回与 nodes 等长的通过标记。
 
     UDP 协议（hysteria/tuic 等）一律放行：TCP 连不通不代表节点不可用。
-    DNS 解析不受 socket timeout 约束，所以用 wait() 设 wall-clock 硬上限，
-    避免个别卡住的解析把整轮拖死。
+
+    并发用固定窗口：在飞的探测数最多 workers*2，内存与节点数无关。老实现一次性
+    submit 全部节点，60 万个节点光 Future 和队列就吃掉几百 MB，这是「预筛时内存飙高」的根因。
+
+    时间预算按规模算（每节点最坏 timeout，workers 路并行），跑不完的按「没测到 = 本轮跳过」
+    处理并记进 stats，避免一个卡死的 DNS 把整轮拖死。
     """
     flags = [True] * len(nodes)
     if not nodes:
         return flags
-    from concurrent.futures import ThreadPoolExecutor, wait
+    from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait
 
-    tasks = {}
-    ex = ThreadPoolExecutor(max_workers=max(1, min(workers, len(nodes))))
+    todo = [i for i, n in enumerate(nodes)
+            if str(n.get("proto") or "").lower() not in UDP_PROTOS]
+    if stats is not None:
+        stats.update({"total": len(nodes), "tcp": len(todo), "tested": 0, "untested": 0})
+    if not todo:
+        return flags
+    # 先按「不通」处理，测通再翻回 True；没测到的自然保持 False
+    for i in todo:
+        flags[i] = False
+
+    workers = max(1, min(workers, len(todo)))
+    window = max(64, workers * 2)
+    if budget is None:
+        waves = (len(todo) + workers - 1) // workers
+        budget = max(30.0, min(1800.0, waves * (timeout + 0.1) * 1.3 + 10))
+    deadline = time.time() + float(budget)
+    t0 = time.time()
+
+    tested = 0
+    inflight = {}
+    ex = ThreadPoolExecutor(max_workers=workers)
     try:
-        for i, node in enumerate(nodes):
-            if str(node.get("proto") or "").lower() in UDP_PROTOS:
-                continue
-            tasks[ex.submit(_tcp_probe_one, node, timeout)] = i
-        wait(tasks, timeout=timeout + 2.0)
-        for fut, i in tasks.items():
+        pos = 0
+        last_note = 0.0
+        while inflight or pos < len(todo):
+            while pos < len(todo) and len(inflight) < window:
+                i = todo[pos]
+                pos += 1
+                inflight[ex.submit(_tcp_probe_one, nodes[i], timeout)] = i
+            if not inflight:
+                break
+            remain = deadline - time.time()
+            if remain <= 0:
+                break
+            done, _ = wait(inflight, timeout=min(remain, 1.0), return_when=FIRST_COMPLETED)
+            for fut in done:
+                i = inflight.pop(fut)
+                tested += 1
+                try:
+                    if fut.result():
+                        flags[i] = True
+                except Exception:
+                    pass
+            if progress is not None and time.time() - last_note >= 5.0:
+                last_note = time.time()
+                try:
+                    progress(tested, len(todo))
+                except Exception:
+                    pass
             if stop_event is not None and stop_event.is_set():
                 raise StopRequested("用户手动停止")
-            try:
-                flags[i] = bool(fut.result()) if fut.done() else False
-            except Exception:
-                flags[i] = False
     finally:
+        # 不等待卡在 DNS 里的线程：它们到超时自己会退出，内核测活不跟着一起卡
         ex.shutdown(wait=False)
+
+    if stats is not None:
+        stats["tested"] = tested
+        stats["untested"] = len(todo) - tested
+        stats["elapsed_ms"] = int((time.time() - t0) * 1000)
     return flags
 
 

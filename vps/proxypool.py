@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from array import array
 import hashlib
 import hmac
 import json
@@ -43,7 +44,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.5.2"
+VERSION = "2.5.3"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -178,6 +179,7 @@ def init_db(conn):
           checked_at INTEGER,
           PRIMARY KEY (run_id, node_id)
         );
+        CREATE INDEX IF NOT EXISTS idx_nodes_seen ON nodes(last_seen DESC);
         CREATE TABLE IF NOT EXISTS discover_log (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           started_at INTEGER NOT NULL, finished_at INTEGER,
@@ -1448,6 +1450,76 @@ def parse_source_nodes(text):
     return "list", items, False
 
 
+def save_source_items(conn, sid, kind, items, now):
+    """把一个源解析出的条目立刻写库，返回写进去的条数。
+
+    去重交给唯一键（proxies 的 proto+host+port+username、nodes 的 fp），
+    不再像以前那样在内存里攒一个全量 dict：200 万条代理光那个 dict 就要 1GB+。
+    """
+    if kind == "sub":
+        rows, seen = [], set()
+        for fp, item in items:
+            if fp in seen:  # 同一份订阅里重复的节点，写库前先就地去掉
+                continue
+            seen.add(fp)
+            rows.append((
+                fp, item["proto"], item["server"], int(item["port"]), item.get("secret", ""),
+                json.dumps(item.get("params", {}), ensure_ascii=False), item.get("name_hint", ""),
+                sid, now, now,
+            ))
+        if rows:
+            conn.executemany(
+                "INSERT INTO nodes (fp, proto, server, port, secret, params, name_hint, source_id, first_seen, last_seen)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(fp) DO UPDATE SET last_seen=excluded.last_seen, "
+                "first_seen=min(first_seen,excluded.first_seen), source_id=excluded.source_id",
+                rows,
+            )
+        return len(rows)
+
+    rows = [
+        (item["proto"], item["host"], item["port"], item["username"], item["password"], now, now, sid)
+        for _fp, item in items
+    ]
+    if rows:
+        conn.executemany(
+            "INSERT INTO proxies (proto, host, port, username, password, first_seen, last_seen, source_id) "
+            "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(proto, host, port, username) "
+            "DO UPDATE SET last_seen=excluded.last_seen, password=excluded.password, source_id=excluded.source_id",
+            rows,
+        )
+    return len(rows)
+
+
+def load_nodes(conn, ids=None, since=None):
+    """读节点完整配置，params 解析成 dict。
+
+    ids 给列表就按 id 取（预筛通过的那批），给 None 就按 since 取本轮入库的全部。
+    按 id 分批查，避免一次 IN 几万个参数撞 SQLite 上限。
+    """
+    cols = "id, fp, proto, server, port, secret, params, name_hint"
+    out = []
+
+    def add(rows):
+        for row in rows:
+            try:
+                params = json.loads(row["params"] or "{}")
+            except Exception:
+                params = {}
+            node = dict(row)
+            node["params"] = params
+            out.append(node)
+
+    if ids is None:
+        add(conn.execute("SELECT %s FROM nodes WHERE last_seen >= ?" % cols, (int(since or 0),)))
+        return out
+    for i in range(0, len(ids), 500):
+        part = list(ids[i : i + 500])
+        add(conn.execute(
+            "SELECT %s FROM nodes WHERE id IN (%s)" % (cols, ",".join("?" * len(part))), part))
+    return out
+
+
 def run_pipeline(conn, reason="manual", stop_event=None):
     started = int(time.time() * 1000)
     cur = conn.execute(
@@ -1489,10 +1561,9 @@ def run_pipeline(conn, reason="manual", stop_event=None):
             "SELECT id, url FROM sources WHERE enabled = 1 ORDER BY id")]
         push_log("开始拉取 %d 个源（串行，逐个下载）" % len(sources))
 
-        unique = {}
-        sub_items = []
         node_counts = {}
         failed_sids = set()
+        written_proxies = written_nodes = 0
         for idx, source in enumerate(sources, 1):
             ensure_active()
             label = "%d/%d %s" % (idx, len(sources), short_url(source["url"]))
@@ -1512,53 +1583,26 @@ def run_pipeline(conn, reason="manual", stop_event=None):
                 continue
             node_counts[sid] = len(items)
             conn.execute("UPDATE sources SET kind=? WHERE id=?", (kind, sid))
+            # 这个源解析完立刻入库并提交，内存里只留一个源的量
+            written = save_source_items(conn, sid, kind, items, int(time.time() * 1000))
+            conn.commit()
             if kind == "sub":
-                sub_items.extend((sid, fp, item) for fp, item in items)
+                written_nodes += written
             else:
-                for _fp, item in items:
-                    # 带上来源 id：普通 txt 代理池也要能归因到源，供「7 天无存活」淘汰使用
-                    unique[(item["proto"], item["host"], item["port"], item["username"])] = (
-                        item, sid
-                    )
+                written_proxies += written
+            items = []
             push_log(
-                "✓ %s %s %d 条 %.1fs" % (label, "订阅" if kind == "sub" else "列表", len(items), time.time() - t0),
-                "ok" if items else "warn",
+                "✓ %s %s %d 条 %.1fs" % (label, "订阅" if kind == "sub" else "列表", written, time.time() - t0),
+                "ok" if written else "warn",
             )
-        conn.commit()
         ensure_active()
-        push_log("拉取完成：普通代理 %d 个 · 订阅节点 %d 个" % (len(unique), len(sub_items)))
-        # 串行拉取可能跑了几分钟，入库时间用拉完的时刻，别用轮次开始时间
-        now = int(time.time() * 1000)
-        if unique:
-            conn.executemany(
-                "INSERT INTO proxies (proto, host, port, username, password, first_seen, last_seen, source_id) "
-                "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(proto, host, port, username) "
-                "DO UPDATE SET last_seen=excluded.last_seen, password=excluded.password",
-                [
-                    (k[0], k[1], k[2], k[3], v[0]["password"], now, now, v[1])
-                    for k, v in unique.items()
-                ],
-            )
-            conn.commit()
-        ensure_active()
-
-        # --- 订阅源：全类型节点解析入库
-        seen = {}
-        for source_id, fp, item in sub_items:
-            if fp not in seen:
-                seen[fp] = (source_id, item)
-        if seen:
-            conn.executemany(
-                "INSERT INTO nodes (fp, proto, server, port, secret, params, name_hint, source_id, first_seen, last_seen)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(fp) DO UPDATE SET last_seen=excluded.last_seen, "
-                "first_seen=min(first_seen,excluded.first_seen), source_id=excluded.source_id",
-                [(fp, n["proto"], n["server"], int(n["port"]), n.get("secret", ""),
-                  json.dumps(n.get("params", {}), ensure_ascii=False), n.get("name_hint", ""),
-                  sid, now, now)
-                 for fp, (sid, n) in seen.items()],
-            )
-            conn.commit()
+        # 本轮真正入库的条数（跨源去重后的库内真实值，读一次索引范围就够）
+        db_proxies = conn.execute(
+            "SELECT COUNT(*) c FROM proxies WHERE last_seen >= ?", (started,)).fetchone()["c"]
+        db_nodes = conn.execute(
+            "SELECT COUNT(*) c FROM nodes WHERE last_seen >= ?", (started,)).fetchone()["c"]
+        push_log("拉取完成：普通代理 %d 个（写入 %d）· 订阅节点 %d 个（写入 %d）" % (
+            db_proxies, written_proxies, db_nodes, written_nodes))
         ensure_active()
         # 零节点自动源：连续 2 轮没解析出任何节点就彻底删掉，别占着库
         try:
@@ -1567,67 +1611,83 @@ def run_pipeline(conn, reason="manual", stop_event=None):
             sys.stderr.write("[purge] 零节点源清理失败：%s\n" % exc)
         ensure_active()
 
-        node_items = []
-        if seen:
-            for row in conn.execute(
-                "SELECT id, fp, proto, server, port, secret, params, name_hint FROM nodes"
-            ).fetchall():
-                if row["fp"] not in seen:
-                    continue
-                try:
-                    params = json.loads(row["params"] or "{}")
-                except Exception:
-                    params = {}
-                node = dict(row)
-                node["params"] = params
-                node_items.append(node)
-        ensure_active()
-
-        # --- TCP 预筛：先把连不上的节点剔掉，只跳过本轮，不写结果也不计分母
-        pre_total = len(node_items)
+        # --- TCP 预筛：先只读轻量字段（id/proto/server/port），筛完再取通过节点的完整配置。
+        # 60 万节点如果全量 dict 驻留内存要 400MB+，没必要为筛不中的节点付这个钱。
+        pre_total = 0
         pre_skipped = 0
         pre_ms = 0
-        if node_items and get_setting(conn, "precheck_enabled", "1") != "0":
+        pre_stats = {}
+        node_items = []
+        precheck_on = bool(db_nodes) and get_setting(conn, "precheck_enabled", "1") != "0"
+        if precheck_on:
             ensure_active()
             try:
                 pre_workers = max(1, min(1000, int(get_setting(
                     conn, "precheck_workers", str(DEF_PRECHECK_WORKERS)))))
             except (TypeError, ValueError):
                 pre_workers = DEF_PRECHECK_WORKERS
+            light = [
+                (row["id"], row["proto"], row["server"], row["port"])
+                for row in conn.execute(
+                    "SELECT id, proto, server, port FROM nodes WHERE last_seen >= ?", (started,))
+            ]
+            pre_total = len(light)
+            probes = [{"proto": p, "server": s, "port": port} for _nid, p, s, port in light]
             pre_t0 = time.time()
+
+            def pre_note(done, total):
+                push_log("TCP 预筛 %d/%d · %.0fs" % (done, total, time.time() - pre_t0))
+
             try:
-                flags = tcp_precheck(node_items, timeout=max(0.3, min(1.2, timeout)),
-                                     workers=pre_workers, stop_event=stop_event)
+                flags = tcp_precheck(probes, timeout=max(0.3, min(1.2, timeout)),
+                                     workers=pre_workers, stop_event=stop_event,
+                                     stats=pre_stats, progress=pre_note)
             except StopRequested:
                 raise
             except Exception as exc:
                 # 预筛本身出错不能让整轮检测失败：全部放行，交给内核判断
                 sys.stderr.write("[precheck] 预筛异常，全部放行：%s\n" % exc)
-                flags = [True] * len(node_items)
-            node_items = [n for n, ok in zip(node_items, flags) if ok]
-            pre_skipped = pre_total - len(node_items)
+                flags = [True] * len(probes)
+            keep_ids = [nid for (nid, _p, _s, _port), ok in zip(light, flags) if ok]
+            pre_skipped = pre_total - len(keep_ids)
             pre_ms = int((time.time() - pre_t0) * 1000)
+            del light, probes, flags
+            node_items = load_nodes(conn, keep_ids)
+            del keep_ids
             ensure_active()
-        set_setting(conn, "last_precheck", json.dumps({
-            "ts": int(time.time() * 1000), "total": pre_total,
-            "passed": len(node_items), "skipped": pre_skipped, "ms": pre_ms,
-        }, ensure_ascii=False))
-        if pre_total:
-            push_log("TCP 预筛：%d 通过 / %d 跳过 · %.1fs" % (
-                len(node_items), pre_skipped, pre_ms / 1000.0))
+        elif db_nodes:
+            node_items = load_nodes(conn, since=started)  # 关闭预筛：整轮节点都测
 
-        all_rows = conn.execute(
-            "SELECT id, proto, host, port, username, password, fail_streak FROM proxies WHERE last_seen >= ? ORDER BY id",
-            (started,),
-        ).fetchall()
-        rows = [r for r in all_rows if should_check(r, run_id)]
+        # --- TCP 预筛收尾：写统计、写日志
+        if precheck_on:
+            set_setting(conn, "last_precheck", json.dumps({
+                "ts": int(time.time() * 1000), "total": pre_total,
+                "passed": len(node_items), "skipped": pre_skipped, "ms": pre_ms,
+                "untested": pre_stats.get("untested", 0),
+            }, ensure_ascii=False))
+        if pre_total:
+            extra = ""
+            if pre_stats.get("untested"):
+                # 预算跑完还有没测到的：如实说出来，别让人以为剩下的是「连不上」
+                extra = " · 预算用尽未测 %d" % pre_stats["untested"]
+            push_log("TCP 预筛：%d 通过 / %d 跳过%s · %.1fs" % (
+                len(node_items), pre_skipped, extra, pre_ms / 1000.0))
+
+        # 只把待测 id 留在内存里（array 每个 8 字节，200 万条约 16MB），字段到每批再查。
+        # 老写法 fetchall 200 万行 Row，光这一份就 1GB，测活还没开始内存就满了。
+        sel_ids = array("q")
+        for r in conn.execute(
+            "SELECT id, fail_streak FROM proxies WHERE last_seen >= ? ORDER BY id", (started,)
+        ):
+            if should_check(r, run_id):
+                sel_ids.append(r["id"])
         conn.execute(
             "UPDATE runs SET phase='check', total=?, updated_at=? WHERE id=?",
-            (len(rows) + len(node_items), int(time.time() * 1000), run_id),
+            (len(sel_ids) + len(node_items), int(time.time() * 1000), run_id),
         )
         conn.commit()
         push_log("开始检测：普通代理 %d 个 · 订阅节点 %d 个 · 并发 %d" % (
-            len(rows), len(node_items), max(5, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))))
+            len(sel_ids), len(node_items), max(5, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))))
 
         # --- check（分批并发）
         alive = checked = 0
@@ -1654,9 +1714,13 @@ def run_pipeline(conn, reason="manual", stop_event=None):
             else:
                 push_log("✗ %s %s" % (addr, res.get("error") or "超时"), "bad")
 
-        for i in range(0, len(rows), batch_size):
+        for i in range(0, len(sel_ids), batch_size):
             ensure_active()
-            batch = [dict(r) for r in rows[i : i + batch_size]]
+            part = sel_ids[i : i + batch_size]
+            batch = [dict(r) for r in conn.execute(
+                "SELECT id, proto, host, port, username, password FROM proxies WHERE id IN (%s) ORDER BY id"
+                % ",".join("?" * len(part)), list(part),
+            )]
             results = check_proxies_batch(
                 batch, timeout, workers=workers, stop_event=stop_event, on_result=on_probe
             )
@@ -1693,7 +1757,7 @@ def run_pipeline(conn, reason="manual", stop_event=None):
                 % (
                     len(batch), len(ok_ids),
                     ("%dms" % (sum(lats) / len(lats))) if lats else "—",
-                    checked, len(rows) + len(node_items),
+                    checked, len(sel_ids) + len(node_items),
                 ),
                 "ok" if ok_ids else "warn",
             )
@@ -2476,6 +2540,9 @@ class Handler(BaseHTTPRequestHandler):
                     pc.get("total", 0), pc.get("passed", 0),
                     pc.get("skipped", 0), pc.get("ms", 0),
                 )
+                if pc.get("untested"):
+                    # 预算用尽没测到的，单独标出来（HTTP 头只能 ASCII）
+                    pc_text += "+%duntested" % pc["untested"]
             except Exception:
                 pc_text = "off"
             extra["X-Diag"] = "sources=%d nodes=%d alive=%d results=%d precheck=%s err=[%s]" % (

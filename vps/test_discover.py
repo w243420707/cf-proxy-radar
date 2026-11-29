@@ -598,5 +598,36 @@ class TestFdLimit(unittest.TestCase):
             self.assertLessEqual(now, hard)
 
 
+class TestHumanError(unittest.TestCase):
+    """运行日志里的失败原因必须是中文，原始 errno 附在括号里。"""
+
+    def test_errno_mapping(self):
+        self.assertIn("主机不可达", P.human_error("[Errno 113] No route to host"))
+        self.assertIn("连接超时", P.human_error("[Errno 110] Connection timed out"))
+        self.assertIn("端口拒绝", P.human_error("[Errno 111] Connection refused"))
+        self.assertIn("连接被重置", P.human_error("[Errno 104] Connection reset by peer"))
+        self.assertIn("句柄用尽", P.human_error("[Errno 24] Too many open files"))
+        # 原始 errno 要留在文案里，方便和系统文档对照
+        self.assertIn("113", P.human_error("[Errno 113] No route to host"))
+
+    def test_internal_messages(self):
+        self.assertIn("不回数据", P.human_error("timeout:read"))
+        self.assertIn("测试站点被拦", P.human_error("target http 403"))
+        self.assertIn("认证失败", P.human_error("socks5 auth rejected"))
+        self.assertIn("不是 SOCKS", P.human_error("not socks5"))
+        self.assertIn("拒绝建隧道", P.human_error("proxy refused tunnel"))
+        self.assertIn("取不到出口 IP", P.human_error("no ip in body"))
+        self.assertIn("解析失败", P.human_error("[Errno -2] Name or service not known"))
+
+    def test_plain_chinese_passthrough_and_fallback(self):
+        self.assertEqual(P.human_error("用户手动停止"), "用户手动停止")
+        self.assertEqual(P.human_error(""), "未知原因")
+        self.assertIn("其他错误", P.human_error("something weird happened"))
+        # 原始系统原文不能原样漏进日志
+        zh = P.human_error("[Errno 113] No route to host")
+        self.assertNotIn("No route to host", zh)
+        self.assertTrue(zh.startswith("主机不可达"))
+
+
 if __name__ == "__main__":
     unittest.main()

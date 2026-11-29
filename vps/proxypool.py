@@ -44,7 +44,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.5.6"
+VERSION = "2.5.7"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -344,6 +344,66 @@ def _fmt_duration(ms):
         return "%dm%02ds" % (m, s)
     h, m = divmod(m, 60)
     return "%dh%02dm" % (h, m)
+
+
+# ---------------------------------------------------------------- 失败原因说人话
+# 探测失败时 Python 抛的是系统原文（[Errno 113] No route to host、timeout:read 之类），
+# 直接铺在运行日志里没人看得懂。这里统一翻成中文，原始 errno 保留在括号里方便对照。
+ERRNO_ZH = {
+    12: "内存不足（本机资源紧张）",
+    24: "本机句柄用尽（并发太高，不是节点问题）",
+    101: "网络不可达（本机没有到该网段的路由）",
+    104: "连接被重置（对端强断，可能被识别或限速）",
+    110: "连接超时（对方一直没回应）",
+    111: "端口拒绝（主机在线，但这个端口没开）",
+    112: "主机已关机",
+    113: "主机不可达（路由不到，多半已下线）",
+    10060: "连接超时（对方一直没回应）",
+    10061: "端口拒绝（主机在线，但这个端口没开）",
+    10065: "主机不可达（路由不到，多半已下线）",
+    11001: "域名解析失败（DNS 查不到这个地址）",
+}
+
+# 顺序敏感：先匹配更具体的串（timeout:read 要排在 timeout 前面）
+ERROR_RULES = (
+    (("timeout:read",), "连上了但不回数据（假代理或被限速）"),
+    (("response too large",), "回包异常巨大（疑似劫持或端口不对）"),
+    (("socks handshake truncated", "not socks5"), "端口上不是 SOCKS（协议不对）"),
+    (("socks5 auth rejected", "socks5 auth failed"), "SOCKS5 认证失败（账号或密码不对）"),
+    (("socks5 connect rejected", "socks4 rejected"), "SOCKS 拒绝转发（代理自己出不去）"),
+    (("proxy refused tunnel",), "代理拒绝建隧道（可能要认证或已被限流）"),
+    (("bad http response",), "回的不是 HTTP（端口或协议不对）"),
+    (("target http",), "能连上，但测试站点被拦了（多半已被限速）"),
+    (("no ip in body",), "回包里取不到出口 IP（疑似被篡改）"),
+    (("too many open files",), "本机句柄用尽（并发太高，不是节点问题）"),
+    (("no route", "unreachable"), "主机不可达（路由不到，多半已下线）"),
+    (("refused", "rejected"), "端口拒绝（主机在线，但这个端口没开）"),
+    (("reset by peer",), "连接被重置（对端强断，可能被识别或限速）"),
+    (("name or service", "getaddrinfo", "nodename nor servname"), "域名解析失败（DNS 查不到这个地址）"),
+    (("timed out", "timeout"), "连接超时（对方一直没回应）"),
+)
+
+
+def human_error(err):
+    """把探测失败原因翻成中文人话；已经是中文的原样返回。
+
+    errno 优先（最可靠），其次按关键词匹配内部错误串，再不然保留一小段原文避免丢信息。
+    """
+    text = str(err or "").strip()
+    if not text:
+        return "未知原因"
+    low = text.lower()
+    m = re.search(r"errno\s*(\d+)", low)
+    if m:
+        code = int(m.group(1))
+        if code in ERRNO_ZH:
+            return "%s（Errno %d）" % (ERRNO_ZH[code], code)
+    for keys, zh in ERROR_RULES:
+        if any(k in low for k in keys):
+            return zh
+    if re.search(r"[\u4e00-\u9fff]", text):
+        return text[:60]
+    return "其他错误（%s）" % text[:60]
 
 
 # ---------------------------------------------------------------- AI 翻译配置
@@ -1793,7 +1853,7 @@ def run_pipeline(conn, reason="manual", stop_event=None):
                 tail = (" · " + res["exit_ip"]) if res.get("exit_ip") else ""
                 push_log("✓ %s %dms%s" % (addr, int(res.get("latency_ms") or 0), tail), "ok")
             else:
-                push_log("✗ %s %s" % (addr, res.get("error") or "超时"), "bad")
+                push_log("✗ %s %s" % (addr, human_error(res.get("error"))), "bad")
 
         for i in range(0, len(sel_ids), batch_size):
             ensure_active()
@@ -2001,7 +2061,7 @@ def run_pipeline(conn, reason="manual", stop_event=None):
         )
         set_setting(conn, "last_finish_ts", str(failed_at))
         cleanup_all(conn, allow_vacuum=False)
-        push_log("本轮中止：%s" % (str(exc)[:160] or "未知原因"), "bad")
+        push_log("本轮中止：%s" % human_error(str(exc)[:160]), "bad")
         return run_id
     finally:
         heartbeat_stop.set()

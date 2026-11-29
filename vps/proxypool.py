@@ -44,7 +44,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.5.3"
+VERSION = "2.5.4"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -260,12 +260,20 @@ def set_setting(conn, key, value):
     conn.commit()
 
 
+def parse_pos_int(value, default, minimum=1):
+    """把设置值折算成整数：下限 minimum（默认 1），不设上限，脏数据回落 default。
+
+    允许 "200"、"200.0" 这类写法；nan / inf / 空串 / 中文都算脏数据。
+    """
+    try:
+        return max(minimum, int(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def parse_run_interval(value):
     """把设置值折算成运行间隔（分钟）：脏数据兜底 1440，下限 1，无上限。"""
-    try:
-        return max(1, int(float(value)))
-    except (TypeError, ValueError, OverflowError):
-        return 1440
+    return parse_pos_int(value, 1440)
 
 
 def run_interval_min(conn):
@@ -287,17 +295,11 @@ def discover_time(conn):
 
 
 def discover_daily_cap(conn):
-    try:
-        return min(50, max(1, int(get_setting(conn, "discover_daily_cap", "10"))))
-    except (TypeError, ValueError, OverflowError):
-        return 10
+    return parse_pos_int(get_setting(conn, "discover_daily_cap", "10"), 10)
 
 
 def discover_stale_days(conn):
-    try:
-        return min(60, max(1, int(get_setting(conn, "discover_stale_days", "7"))))
-    except (TypeError, ValueError, OverflowError):
-        return 7
+    return parse_pos_int(get_setting(conn, "discover_stale_days", "7"), 7)
 
 
 # ---------------------------------------------------------------- 运行日志（只在内存）
@@ -1529,7 +1531,7 @@ def run_pipeline(conn, reason="manual", stop_event=None):
     conn.commit()
     run_id = cur.lastrowid
     push_log("开始检测轮次 #%d（%s）" % (run_id, "手动" if reason == "manual" else "定时"))
-    timeout = float(get_setting(conn, "timeout_ms", str(DEF_TIMEOUT_MS))) / 1000.0
+    timeout = parse_pos_int(get_setting(conn, "timeout_ms", str(DEF_TIMEOUT_MS)), DEF_TIMEOUT_MS) / 1000.0
 
     def ensure_active():
         if stop_event is not None and stop_event.is_set():
@@ -1621,11 +1623,10 @@ def run_pipeline(conn, reason="manual", stop_event=None):
         precheck_on = bool(db_nodes) and get_setting(conn, "precheck_enabled", "1") != "0"
         if precheck_on:
             ensure_active()
-            try:
-                pre_workers = max(1, min(1000, int(get_setting(
-                    conn, "precheck_workers", str(DEF_PRECHECK_WORKERS)))))
-            except (TypeError, ValueError):
-                pre_workers = DEF_PRECHECK_WORKERS
+            pre_workers = parse_pos_int(
+                get_setting(conn, "precheck_workers", str(DEF_PRECHECK_WORKERS)),
+                DEF_PRECHECK_WORKERS,
+            )
             light = [
                 (row["id"], row["proto"], row["server"], row["port"])
                 for row in conn.execute(
@@ -1686,13 +1687,14 @@ def run_pipeline(conn, reason="manual", stop_event=None):
             (len(sel_ids) + len(node_items), int(time.time() * 1000), run_id),
         )
         conn.commit()
+        # 每轮只读一次：并发、批大小都是「最小 1、不设上限」
+        workers = parse_pos_int(get_setting(conn, "check_workers", str(DEF_WORKERS)), DEF_WORKERS)
+        batch_size = parse_pos_int(get_setting(conn, "check_batch", str(DEF_BATCH)), DEF_BATCH)
         push_log("开始检测：普通代理 %d 个 · 订阅节点 %d 个 · 并发 %d" % (
-            len(sel_ids), len(node_items), max(5, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))))
+            len(sel_ids), len(node_items), workers))
 
         # --- check（分批并发）
         alive = checked = 0
-        batch_size = max(50, int(get_setting(conn, "check_batch", str(DEF_BATCH))))
-        workers = max(5, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))
         pending_geo, last_geo_at = [], 0.0
         log_at = [0.0, 0.0]
 
@@ -1834,11 +1836,8 @@ def run_pipeline(conn, reason="manual", stop_event=None):
                     )
 
             try:
-                node_workers = max(20, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))
-                try:
-                    node_batch = max(16, min(64, int(get_setting(conn, "node_batch", "32"))))
-                except (TypeError, ValueError):
-                    node_batch = 32
+                node_workers = workers
+                node_batch = parse_pos_int(get_setting(conn, "node_batch", "32"), 32)
                 probe_nodes(node_items, timeout=timeout, workers=node_workers, batch=node_batch,
                             stop_event=stop_event, progress=save_node_chunk)
             except StopRequested:
@@ -1994,9 +1993,9 @@ def cleanup_all(conn, allow_vacuum=True):
 
 def stale_after_ms(conn):
     """一轮多久没推进就算死了：按「一批最长耗时」估，留 3 倍余量再加 2 分钟。"""
-    workers = max(5, int(get_setting(conn, "check_workers", str(DEF_WORKERS))))
-    batch = max(50, int(get_setting(conn, "check_batch", str(DEF_BATCH))))
-    timeout_ms = int(get_setting(conn, "timeout_ms", str(DEF_TIMEOUT_MS)))
+    workers = parse_pos_int(get_setting(conn, "check_workers", str(DEF_WORKERS)), DEF_WORKERS)
+    batch = parse_pos_int(get_setting(conn, "check_batch", str(DEF_BATCH)), DEF_BATCH)
+    timeout_ms = parse_pos_int(get_setting(conn, "timeout_ms", str(DEF_TIMEOUT_MS)), DEF_TIMEOUT_MS)
     return int(max(300_000, batch / workers * timeout_ms * 3 + 120_000))
 
 
@@ -2690,12 +2689,12 @@ class Handler(BaseHTTPRequestHandler):
                     "runId": rid,
                     "proxyTotal": (active or last)["total"] if (active or last) else 0,
                     "runIntervalMin": run_interval_min(self.conn),
-                    "timeoutMs": int(get_setting(self.conn, "timeout_ms", str(DEF_TIMEOUT_MS))),
-                    "checkWorkers": int(get_setting(self.conn, "check_workers", str(DEF_WORKERS))),
-                    "checkBatch": int(get_setting(self.conn, "check_batch", str(DEF_BATCH))),
+                    "timeoutMs": parse_pos_int(get_setting(self.conn, "timeout_ms", str(DEF_TIMEOUT_MS)), DEF_TIMEOUT_MS),
+                    "checkWorkers": parse_pos_int(get_setting(self.conn, "check_workers", str(DEF_WORKERS)), DEF_WORKERS),
+                    "checkBatch": parse_pos_int(get_setting(self.conn, "check_batch", str(DEF_BATCH)), DEF_BATCH),
                     "precheckEnabled": get_setting(self.conn, "precheck_enabled", "1") != "0",
-                    "precheckWorkers": int(get_setting(self.conn, "precheck_workers", str(DEF_PRECHECK_WORKERS))),
-                    "nodeBatch": int(get_setting(self.conn, "node_batch", "32")),
+                    "precheckWorkers": parse_pos_int(get_setting(self.conn, "precheck_workers", str(DEF_PRECHECK_WORKERS)), DEF_PRECHECK_WORKERS),
+                    "nodeBatch": parse_pos_int(get_setting(self.conn, "node_batch", "32"), 32),
                     "discoverEnabled": discover_enabled(self.conn),
                     "discoverTime": discover_time(self.conn),
                     "discoverDailyCap": discover_daily_cap(self.conn),
@@ -2964,20 +2963,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             body = self._body()
             if "timeoutMs" in body:
-                set_setting(self.conn, "timeout_ms", str(min(10000, max(500, int(body["timeoutMs"])))))
+                set_setting(self.conn, "timeout_ms", str(parse_pos_int(body["timeoutMs"], DEF_TIMEOUT_MS)))
             if "runIntervalMin" in body:
                 set_setting(self.conn, "run_interval_min", str(parse_run_interval(body["runIntervalMin"])))
             if "checkWorkers" in body:
-                set_setting(self.conn, "check_workers", str(min(200, max(5, int(body["checkWorkers"])))))
+                set_setting(self.conn, "check_workers", str(parse_pos_int(body["checkWorkers"], DEF_WORKERS)))
             if "checkBatch" in body:
-                set_setting(self.conn, "check_batch", str(min(1000, max(50, int(body["checkBatch"])))))
+                set_setting(self.conn, "check_batch", str(parse_pos_int(body["checkBatch"], DEF_BATCH)))
             if "precheckEnabled" in body:
                 on = str(body["precheckEnabled"]).lower() in ("1", "true", "on", "yes")
                 set_setting(self.conn, "precheck_enabled", "1" if on else "0")
             if "precheckWorkers" in body:
-                set_setting(self.conn, "precheck_workers", str(min(1000, max(1, int(body["precheckWorkers"])))))
+                set_setting(self.conn, "precheck_workers", str(parse_pos_int(body["precheckWorkers"], DEF_PRECHECK_WORKERS)))
             if "nodeBatch" in body:
-                set_setting(self.conn, "node_batch", str(min(64, max(16, int(body["nodeBatch"])))))
+                set_setting(self.conn, "node_batch", str(parse_pos_int(body["nodeBatch"], 32)))
             if "discoverEnabled" in body:
                 on = str(body["discoverEnabled"]).lower() in ("1", "true", "on", "yes")
                 set_setting(self.conn, "discover_enabled", "1" if on else "0")
@@ -3014,15 +3013,12 @@ class Handler(BaseHTTPRequestHandler):
                     set_setting(self.conn, "ai_api_key", "")
                 elif v:
                     set_setting(self.conn, "ai_api_key", v[:400])
-            for key, store_key, cap, default in (
-                ("discoverDailyCap", "discover_daily_cap", 50, 10),
-                ("discoverStaleDays", "discover_stale_days", 60, 7),
+            for key, store_key, default in (
+                ("discoverDailyCap", "discover_daily_cap", 10),
+                ("discoverStaleDays", "discover_stale_days", 7),
             ):
                 if key in body:
-                    try:
-                        set_setting(self.conn, store_key, str(min(cap, max(1, int(body[key])))))
-                    except (TypeError, ValueError, OverflowError):
-                        set_setting(self.conn, store_key, str(default))
+                    set_setting(self.conn, store_key, str(parse_pos_int(body[key], default)))
             return self._json({"ok": True})
 
         if path == "/api/password":

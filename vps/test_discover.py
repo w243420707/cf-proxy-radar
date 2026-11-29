@@ -521,5 +521,49 @@ class TestProbeCallback(unittest.TestCase):
         self.assertEqual(res[1]["alive"], True)
 
 
+class TestNumericSettingsUncapped(unittest.TestCase):
+    """检测参数的数值项：最低 1、不设上限，脏数据回落默认值。"""
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp(prefix="ppr-num-")
+        self.conn = P.db_connect(os.path.join(tmp, "t.db"))
+        P.init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_parse_pos_int(self):
+        self.assertEqual(P.parse_pos_int("0", 7), 1)
+        self.assertEqual(P.parse_pos_int(-5, 7), 1)
+        self.assertEqual(P.parse_pos_int("0.4", 7), 1)
+        self.assertEqual(P.parse_pos_int("", 7), 7)
+        self.assertEqual(P.parse_pos_int("abc", 7), 7)
+        self.assertEqual(P.parse_pos_int(None, 7), 7)
+        self.assertEqual(P.parse_pos_int("2000000", 7), 2000000)
+        self.assertEqual(P.parse_pos_int(3.9, 7), 3)
+
+    def test_no_upper_bound_roundtrip(self):
+        for key, store, getter in (
+            ("timeoutMs", "timeout_ms", lambda c: P.parse_pos_int(
+                P.get_setting(c, "timeout_ms", "1"), 1)),
+            ("checkWorkers", "check_workers", lambda c: P.parse_pos_int(
+                P.get_setting(c, "check_workers", "1"), 1)),
+            ("checkBatch", "check_batch", lambda c: P.parse_pos_int(
+                P.get_setting(c, "check_batch", "1"), 1)),
+            ("precheckWorkers", "precheck_workers", lambda c: P.parse_pos_int(
+                P.get_setting(c, "precheck_workers", "1"), 1)),
+            ("nodeBatch", "node_batch", lambda c: P.parse_pos_int(
+                P.get_setting(c, "node_batch", "1"), 1)),
+            ("discoverDailyCap", "discover_daily_cap", P.discover_daily_cap),
+            ("discoverStaleDays", "discover_stale_days", P.discover_stale_days),
+            ("runIntervalMin", "run_interval_min", P.run_interval_min),
+        ):
+            with self.subTest(key=key):
+                P.set_setting(self.conn, store, "999999")
+                self.assertEqual(getter(self.conn), 999999)
+                P.set_setting(self.conn, store, "0")
+                self.assertEqual(getter(self.conn), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

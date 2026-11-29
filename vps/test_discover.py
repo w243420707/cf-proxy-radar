@@ -565,5 +565,13 @@ class TestNumericSettingsUncapped(unittest.TestCase):
                 self.assertEqual(getter(self.conn), 1)
 
 
+    def test_ui_exposes_check_batch(self):
+        import ui_html
+        html = ui_html.APP_HTML
+        self.assertIn('id="checkBatch"', html)
+        self.assertIn('id="saveCheckBatch"', html)
+        self.assertIn('id="checkBatch" type="number" min="1"', html)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -571,6 +571,31 @@ class TestNumericSettingsUncapped(unittest.TestCase):
         self.assertIn('id="checkBatch"', html)
         self.assertIn('id="saveCheckBatch"', html)
         self.assertIn('id="checkBatch" type="number" min="1"', html)
+        self.assertIn('id="workersHint"', html)
+
+
+class TestFdLimit(unittest.TestCase):
+    """句柄上限：并发超过 fd 上限时按上限收敛，读不到就不干预。"""
+
+    def test_cap_by_soft_limit(self):
+        with mock.patch.object(P, "fd_soft_limit", return_value=1024):
+            self.assertEqual(P.fd_worker_cap(5000), (1024 - P.FD_RESERVE, 1024))
+            self.assertEqual(P.fd_worker_cap(100), (100, 1024))
+        with mock.patch.object(P, "fd_soft_limit", return_value=0):
+            self.assertEqual(P.fd_worker_cap(5000), (5000, 0))
+        with mock.patch.object(P, "fd_soft_limit", return_value=512):
+            self.assertEqual(P.fd_worker_cap(5000), (512 - P.FD_RESERVE, 512))
+        # 上限小到连预留都不够时不动，免得把并发压成个位数
+        with mock.patch.object(P, "fd_soft_limit", return_value=P.FD_RESERVE):
+            self.assertEqual(P.fd_worker_cap(5000), (5000, P.FD_RESERVE))
+
+    def test_raise_fd_limit_shape(self):
+        old, now, hard = P.raise_fd_limit()
+        for v in (old, now, hard):
+            self.assertIsInstance(v, int)
+            self.assertGreaterEqual(v, 0)
+        if now and hard:
+            self.assertLessEqual(now, hard)
 
 
 if __name__ == "__main__":

@@ -44,7 +44,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "2.5.5"
+VERSION = "2.5.6"
 COOKIE = "ppr_session"
 SESSION_TTL = 7 * 24 * 3600
 # 检测参数默认值：并发数 × 超时 大致决定一轮耗时，这里集中定义，避免前后端各写一套
@@ -1522,6 +1522,61 @@ def load_nodes(conn, ids=None, since=None):
     return out
 
 
+# ---------------------------------------------------------------- 文件句柄上限
+# 每个在跑的探测占 1 个 socket（=1 个 fd）。Linux 默认 soft limit 常见是 1024，
+# 并发一调高就会大面积报 [Errno 24] Too many open files，看着像代理全挂，其实是进程自己开不出 fd。
+FD_RESERVE = 256
+
+
+def fd_soft_limit():
+    """当前进程的文件句柄软上限；读不到（Windows / 受限环境）返回 0。"""
+    try:
+        import resource
+        soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        return int(soft) if soft and soft > 0 else 0
+    except Exception:
+        return 0
+
+
+def raise_fd_limit():
+    """把软上限抬到硬上限（不需要 root，硬上限由 systemd / ulimit 决定）。
+
+    返回 (原软上限, 现软上限, 硬上限)，读不到返回 (0, 0, 0)。
+    """
+    try:
+        import resource
+        old, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        try:
+            target = int(hard)
+        except (TypeError, ValueError, OverflowError):
+            target = 0
+        # RLIM_INFINITY 在 Linux 上是 -1，不拿它当目标值
+        if target > 0 and target > old:
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+            except (ValueError, OSError):
+                pass
+        soft, hard2 = resource.getrlimit(resource.RLIMIT_NOFILE)
+        try:
+            hard2 = int(hard2)
+        except (TypeError, ValueError, OverflowError):
+            hard2 = 0
+        return int(old), int(soft), max(0, hard2)
+    except Exception:
+        return 0, 0, 0
+
+
+def fd_worker_cap(workers, reserve=FD_RESERVE):
+    """按句柄软上限收并发，返回 (实际并发, 软上限)。
+
+    上限读不到、或小到连预留都不够时不干预（有些容器里 RLIMIT 不可信）。
+    """
+    soft = fd_soft_limit()
+    if soft <= reserve:
+        return workers, soft
+    return min(workers, max(32, soft - reserve)), soft
+
+
 def run_pipeline(conn, reason="manual", stop_event=None):
     started = int(time.time() * 1000)
     cur = conn.execute(
@@ -1627,6 +1682,14 @@ def run_pipeline(conn, reason="manual", stop_event=None):
                 get_setting(conn, "precheck_workers", str(DEF_PRECHECK_WORKERS)),
                 DEF_PRECHECK_WORKERS,
             )
+            pre_workers_cfg = pre_workers
+            pre_workers, _fd = fd_worker_cap(pre_workers)
+            if pre_workers < pre_workers_cfg:
+                push_log(
+                    "预筛并发 %d 超过系统文件句柄上限 %d，本次按 %d 跑"
+                    % (pre_workers_cfg, _fd, pre_workers),
+                    "warn",
+                )
             light = [
                 (row["id"], row["proto"], row["server"], row["port"])
                 for row in conn.execute(
@@ -1687,16 +1750,25 @@ def run_pipeline(conn, reason="manual", stop_event=None):
             (len(sel_ids) + len(node_items), int(time.time() * 1000), run_id),
         )
         conn.commit()
-        # 每轮只读一次：并发、批大小都是「最小 1、不设上限」
-        workers = parse_pos_int(get_setting(conn, "check_workers", str(DEF_WORKERS)), DEF_WORKERS)
+        # 每轮只读一次：并发、批大小都是「最小 1、不设上限」；超过系统句柄上限时按上限收敛
+        workers_cfg = parse_pos_int(get_setting(conn, "check_workers", str(DEF_WORKERS)), DEF_WORKERS)
+        workers, fd_soft = fd_worker_cap(workers_cfg)
+        if workers < workers_cfg:
+            push_log(
+                "并发 %d 超过系统文件句柄上限 %d（预留 %d），本轮按 %d 跑；调高 LimitNOFILE 可放开"
+                % (workers_cfg, fd_soft, FD_RESERVE, workers),
+                "warn",
+            )
         batch_size = parse_pos_int(get_setting(conn, "check_batch", str(DEF_BATCH)), DEF_BATCH)
-        push_log("开始检测：普通代理 %d 个 · 订阅节点 %d 个 · 并发 %d" % (
-            len(sel_ids), len(node_items), workers))
+        push_log("开始检测：普通代理 %d 个 · 订阅节点 %d 个 · 并发 %d%s" % (
+            len(sel_ids), len(node_items), workers,
+            (" · 句柄上限 %d" % fd_soft) if fd_soft else ""))
 
         # --- check（分批并发）
         alive = checked = 0
         pending_geo, last_geo_at = [], 0.0
         log_at = [0.0, 0.0]
+        fd_err = [0]
 
         def on_probe(proxy, res):
             """每出一条检测结果就写日志，但限流：存活 0.7 秒一条，失败 3 秒留一条样例。
@@ -1704,6 +1776,13 @@ def run_pipeline(conn, reason="manual", stop_event=None):
             免费池里大半是死号，失败不采样的话日志会被 ✗ 刷满，看不到有效信息。
             """
             alive = bool(res.get("alive"))
+            if not alive and "too many open files" in str(res.get("error") or "").lower():
+                fd_err[0] += 1
+                if fd_err[0] == 1:
+                    push_log(
+                        "文件句柄耗尽（Errno 24）：本轮结果会失真，调低并发或调高 systemd 的 LimitNOFILE",
+                        "bad",
+                    )
             slot = 0 if alive else 1
             now_ts = time.time()
             if now_ts - log_at[slot] < (0.7 if alive else 3.0):
@@ -2692,6 +2771,7 @@ class Handler(BaseHTTPRequestHandler):
                     "timeoutMs": parse_pos_int(get_setting(self.conn, "timeout_ms", str(DEF_TIMEOUT_MS)), DEF_TIMEOUT_MS),
                     "checkWorkers": parse_pos_int(get_setting(self.conn, "check_workers", str(DEF_WORKERS)), DEF_WORKERS),
                     "checkBatch": parse_pos_int(get_setting(self.conn, "check_batch", str(DEF_BATCH)), DEF_BATCH),
+                    "fdLimit": fd_soft_limit(),
                     "precheckEnabled": get_setting(self.conn, "precheck_enabled", "1") != "0",
                     "precheckWorkers": parse_pos_int(get_setting(self.conn, "precheck_workers", str(DEF_PRECHECK_WORKERS)), DEF_PRECHECK_WORKERS),
                     "nodeBatch": parse_pos_int(get_setting(self.conn, "node_batch", "32"), 32),
@@ -3135,6 +3215,15 @@ def main():
             (DEFAULT_SOURCE, int(time.time() * 1000)),
         )
         conn.commit()
+
+    # 探测是「一个并发一个 socket」，Linux 默认 1024 会把高并发直接卡死在 fd 上。
+    # systemd 里写了 LimitNOFILE 最好；没写时这里把软上限抬到硬上限（不需要 root）。
+    fd_old, fd_now, fd_hard = raise_fd_limit()
+    if fd_now:
+        if fd_now > fd_old:
+            print("文件句柄上限：%d → %d（硬上限 %d）" % (fd_old, fd_now, fd_hard), flush=True)
+        else:
+            print("文件句柄上限：%d" % fd_now, flush=True)
 
     # 只有真正起服务时才收尾孤儿运行：--reset-password / --init-only 不碰运行状态
     orphans = close_orphan_runs(conn)

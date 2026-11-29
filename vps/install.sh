@@ -130,6 +130,19 @@ EOF
   systemctl enable "$APP_NAME" >/dev/null 2>&1
 }
 
+setup_limits() {
+  # 一个并发占一个 socket。老 unit 没写 LimitNOFILE 时默认只有 1024，并发一高就
+  # 大面积 [Errno 24] Too many open files。用 drop-in 补，不重写 unit，避免覆盖
+  # 用户自己改过的 ExecStart 等配置。
+  local dir="/etc/systemd/system/${APP_NAME}.service.d"
+  mkdir -p "$dir"
+  cat > "$dir/nofile.conf" <<EOF
+[Service]
+LimitNOFILE=65535
+EOF
+  systemctl daemon-reload
+}
+
 install_cores() {
   # 分享链接节点（vmess/vless/ss/SSR/…）必须靠 mihomo 起本地监听才能测活；
   # sing-box 只用于校验导出的配置。下载逻辑统一放在 cores.py，脚本与服务
@@ -207,6 +220,7 @@ do_install() {
   fi
 
   make_service
+  setup_limits
   setup_logrotate
   systemctl restart "$APP_NAME"
   sleep 2
@@ -283,6 +297,7 @@ do_update() {
     exit 1
   fi
   install_cores
+  setup_limits
   setup_logrotate
   if ! systemctl restart "$APP_NAME"; then
     show_service_failure

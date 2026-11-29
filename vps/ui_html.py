@@ -310,7 +310,7 @@ APP_BODY = r"""
       </div>
       <div class="panel hide" id="tab-params">
         <div class="row"><span class="lab">单条超时 (ms)</span><input id="timeoutMs" type="number" min="1" step="100" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="saveTimeout">保存</button><span class="muted" style="font-size:12px">最低 1，不设上限</span></div>
-        <div class="row"><span class="lab">并发数</span><input id="checkWorkers" type="number" min="1" step="1" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="saveWorkers">保存</button><span class="muted" style="font-size:12px">同时探测的代理数，最低 1、不设上限；越大越快但更耗资源</span></div>
+        <div class="row"><span class="lab">并发数</span><input id="checkWorkers" type="number" min="1" step="1" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="saveWorkers">保存</button><span class="muted" id="workersHint" style="font-size:12px">同时探测的代理数，最低 1、不设上限；越大越快但更耗资源</span></div>
         <div class="row"><span class="lab">每批代理数</span><input id="checkBatch" type="number" min="1" step="1" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="saveCheckBatch">保存</button><span class="muted" style="font-size:12px">每批落库、刷进度的条数；默认 400，最低 1、不设上限；调小进度更细，调大写库更少</span></div>
         <div class="row"><span class="lab">TCP 预筛</span><select id="precheckEnabled"><option value="1">开启（推荐）</option><option value="0">关闭</option></select><button id="savePrecheckEnabled">保存</button><span class="muted" style="font-size:12px">先用高并发连节点的地址和端口，连不通的本轮直接跳过；关掉则回到老行为</span></div>
         <div class="row"><span class="lab">预筛并发数</span><input id="precheckWorkers" type="number" min="1" step="1" autocomplete="new-password" spellcheck="false" data-lpignore="true" data-form-type="other" style="width:110px"><button id="savePrecheckWorkers">保存</button><span class="muted" style="font-size:12px">默认 256，最低 1、不设上限；预筛有总时间预算，跑不完的按跳过处理并在日志里注明</span></div>
@@ -501,6 +501,10 @@ function loadState(){
     S.runId=d.runId||0;S.summary=d.summary||[];
     el('timeoutMs').value=d.timeoutMs;el('runIntervalMin').value=d.runIntervalMin;
     el('checkWorkers').value=d.checkWorkers||80;
+    var fd=d.fdLimit||0;
+    el('workersHint').textContent=fd
+      ? ('同时探测的代理数，最低 1、不设上限；系统句柄上限 '+fd+'，填更大时本轮会压到上限以内')
+      : '同时探测的代理数，最低 1、不设上限；越大越快但更耗资源';
     el('checkBatch').value=d.checkBatch||400;
     el('precheckEnabled').value=d.precheckEnabled?'1':'0';
     el('precheckWorkers').value=d.precheckWorkers||256;
